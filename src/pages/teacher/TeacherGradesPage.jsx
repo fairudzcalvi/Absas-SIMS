@@ -1,9 +1,24 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
-import { getCurriculumSubjects, getDepEdSubjectWeights, sortSubjectsByCurriculum } from '../../utils/curriculum';
-import { cleanSectionName } from '../../utils/formatters';
+import {
+  DEPED_CURRICULUM,
+  getCurriculumSubjects,
+  getDepEdSubjectWeights,
+  sortSubjectsByCurriculum,
+} from '../../utils/curriculum';
+import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
+import {
+  isLeadershipProfile,
+  fetchTeacherSchedules,
+  fetchSySections,
+  isAdviserForClass,
+  canTeacherEditStudent,
+  parseSectionFilterToken,
+  fetchScopedStudents,
+} from '../../utils/teacherRoster';
 
+/* ── Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoGrades() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -33,24 +48,24 @@ function IcoCalendar() {
 function IcoLock() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-      <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
     </svg>
   );
 }
 function IcoShield() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     </svg>
   );
 }
 function IcoUserCheck() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
-      <circle cx="8.5" cy="7" r="4"/>
-      <polyline points="17 11 19 13 23 9"/>
+      <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+      <circle cx="8.5" cy="7" r="4" />
+      <polyline points="17 11 19 13 23 9" />
     </svg>
   );
 }
@@ -59,7 +74,6 @@ const GRADE_OPTIONS  = Array.from({ length: 12 }, (_, i) => ({ value: i + 1, lab
 const QUARTER_LABELS = { '1Q': '1st Quarter', '2Q': '2nd Quarter', '3Q': '3rd Quarter', '4Q': '4th Quarter' };
 
 // DepEd Transmutation Table (Initial Grade -> Transmuted Grade)
-// Sorted descending by the lower bound of each range.
 const TRANSMUTATION_TABLE = [
   { min: 100.00, grade: 100 },
   { min: 98.40,  grade: 99 },
@@ -104,7 +118,6 @@ const TRANSMUTATION_TABLE = [
   { min: 0.00,   grade: 60 },
 ];
 
-// Converts a raw "Initial Grade" (0-100) into its DepEd "Transmuted Grade".
 function transmuteGrade(initialGrade) {
   if (initialGrade === null || initialGrade === undefined || isNaN(initialGrade)) return '';
   const clamped = Math.min(100, Math.max(0, initialGrade));
@@ -137,66 +150,58 @@ function computeGradeRow(row, wwWeight, ptWeight, qaWeight) {
   };
 }
 
-const DEFAULT_SUBJECTS = [
-  'Mathematics',
-  'Science',
-  'English',
-  'Filipino',
-  'Araling Panlipunan',
-  'MAPEH',
-  'Edukasyon sa Pagpapakatao (EsP)',
-  'Technology and Livelihood Education (TLE)',
-  'Computer / ICT',
-  'Music',
-  'Arts',
-  'Physical Education',
-  'Health',
-];
+const ALL_CURRICULUM_SUBJECTS = Array.from(new Set(Object.values(DEPED_CURRICULUM).flat()));
 
 export default function TeacherGradesPage() {
   const { supabase, profile, activePolicy, academicPolicies, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
   const location = useLocation();
-
   const currentSy = selectedSchoolYear || activeSchoolYear;
 
-  const [gradeFilter, setGrade]   = useState(location.state?.presetGrade ? String(location.state.presetGrade) : '');
-  const [subject, setSubject]     = useState(location.state?.presetSubject || '');
-  const [sectionFilter, setSectionFilter] = useState(
-    location.state?.presetSection
-      ? cleanSectionName(location.state.presetSection, location.state?.presetGrade)
-      : ''
-  );
-  const [quarter, setQuarter]     = useState('1Q');
+  const initialGrade = location.state?.presetGrade ? String(location.state.presetGrade) : '';
+  const initialSecClean = location.state?.presetSection
+    ? cleanSectionName(location.state.presetSection, location.state?.presetGrade)
+    : '';
+  const initialSecToken = initialSecClean
+    ? (initialGrade ? `${initialGrade}::${initialSecClean}` : initialSecClean)
+    : '';
+
+  const [gradeFilter, setGrade]           = useState(initialGrade);
+  const [subject, setSubject]             = useState(location.state?.presetSubject || '');
+  const [sectionFilter, setSectionFilter] = useState(initialSecToken);
+  const [search, setSearch]               = useState('');
+  const [quarter, setQuarter]             = useState('1Q');
   const [availableQuarters, setAvailableQuarters] = useState([
     { key: '1Q', num: 1, label: '1st Quarter' },
     { key: '2Q', num: 2, label: '2nd Quarter' },
     { key: '3Q', num: 3, label: '3rd Quarter' },
     { key: '4Q', num: 4, label: '4th Quarter' },
   ]);
-  const [students, setStudents]   = useState([]);
-  const [gradeMap, setGradeMap]   = useState({}); // { student_record_id: { written_works, performance_tasks, quarterly_assessment, quarter_grade } }
-  const [loading, setLoading]     = useState(false);
-  const [saving, setSaving]       = useState(false);
-  const [saved, setSaved]         = useState(false);
-  const [saveError, setSaveError] = useState('');
-  const [subjects, setSubjects]   = useState(DEFAULT_SUBJECTS);
+  const [students, setStudents]           = useState([]);
+  const [gradeMap, setGradeMap]           = useState({}); // { student_record_id: { ...scores } }
+  const [summaryMap, setSummaryMap]       = useState({}); // { student_record_id: [ { subject, quarter_grade } ] } when !subject
+  const [loading, setLoading]             = useState(true);
+  const [saving, setSaving]               = useState(false);
+  const [saved, setSaved]                 = useState(false);
+  const [saveError, setSaveError]         = useState('');
+  const [subjects, setSubjects]           = useState(ALL_CURRICULUM_SUBJECTS);
   const [availableSections, setAvailableSections] = useState([]);
   const [teacherSchedules, setTeacherSchedules]   = useState([]);
   const [customSubjectMode, setCustomSubjectMode] = useState(false);
   const [gradingLocked, setGradingLocked] = useState(false);
+  const [assignedTeacherInfo, setAssignedTeacherInfo] = useState(null);
 
   // Fetch configured quarters for the selected/active school year
   useEffect(() => {
+    let ignore = false;
     async function loadQuarters() {
       if (!currentSy?.id) return;
-
       const { data: qData } = await supabase
         .from('quarters')
         .select('*')
         .eq('school_year_id', currentSy.id)
         .order('quarter_number', { ascending: true });
 
-      if (qData && qData.length > 0) {
+      if (!ignore && qData && qData.length > 0) {
         const mapped = qData.map(q => ({
           key: `${q.quarter_number}Q`,
           num: q.quarter_number,
@@ -208,18 +213,23 @@ export default function TeacherGradesPage() {
       }
     }
     loadQuarters();
+    return () => { ignore = true; };
   }, [supabase, currentSy]);
 
   // Check if grading is locked for the selected quarter and school year
   useEffect(() => {
+    let ignore = false;
     async function checkGradingLock() {
       if (isHistoricalYear) {
-        setGradingLocked(true);
+        if (!ignore) setGradingLocked(true);
         return;
       }
 
-      const qNum = parseInt(quarter?.replace('Q', ''));
-      if (!qNum || !currentSy?.id) return;
+      const qNum = parseInt(quarter?.replace('Q', ''), 10);
+      if (!qNum || !currentSy?.id) {
+        if (!ignore) setGradingLocked(false);
+        return;
+      }
 
       const { data: qData } = await supabase
         .from('quarters')
@@ -229,9 +239,10 @@ export default function TeacherGradesPage() {
         .limit(1)
         .maybeSingle();
 
-      setGradingLocked(qData ? !qData.is_grading_open : false);
+      if (!ignore) setGradingLocked(qData ? !qData.is_grading_open : false);
     }
     checkGradingLock();
+    return () => { ignore = true; };
   }, [supabase, quarter, currentSy, isHistoricalYear]);
 
   // Load subjects according to grade level curriculum + db subjects
@@ -239,14 +250,14 @@ export default function TeacherGradesPage() {
     let ignore = false;
     async function loadSubjects() {
       const gl = gradeFilter ? Number(gradeFilter) : null;
-      const baseList = gl ? getCurriculumSubjects(gl) : DEFAULT_SUBJECTS;
+      const baseList = gl ? getCurriculumSubjects(gl) : ALL_CURRICULUM_SUBJECTS;
 
       const { data, error } = await supabase
         .from('subjects')
         .select('subject_name, grade_level')
         .eq('status', 'Active');
-      
-      const dbSubjects = (!error && data) 
+
+      const dbSubjects = (!error && data)
         ? data.filter(s => !gl || !s.grade_level || s.grade_level === gl).map(s => s.subject_name)
         : [];
 
@@ -270,317 +281,116 @@ export default function TeacherGradesPage() {
           }
         }
       } else {
-        const { data: gradeSubjs } = await supabase
-          .from('grades')
-          .select('subject');
+        const { data: gradeSubjs } = await supabase.from('grades').select('subject');
         prevSubjs = gradeSubjs ? gradeSubjs.map(g => g.subject).filter(Boolean) : [];
       }
 
       if (ignore) return;
       const unique = [...new Set([...baseList, ...dbSubjects, ...prevSubjs])];
-      const sorted = sortSubjectsByCurriculum(unique, gl);
-      setSubjects(sorted);
+      setSubjects(gl ? sortSubjectsByCurriculum(unique, gl) : unique.sort((a, b) => a.localeCompare(b)));
     }
     loadSubjects();
     return () => { ignore = true; };
   }, [supabase, gradeFilter]);
 
-  // Leadership & Coverage Authorization determination
-  const isLeadership = useMemo(() => {
-    if (!profile) return false;
-    if (profile.can_edit_all_grades || profile.coverage_authorized || profile.is_admin || profile.is_leadership) {
-      return true;
-    }
-    const role = (profile.role || '').toLowerCase();
-    const pos = (profile.position || '').toLowerCase();
-    const leadershipKeywords = ['principal', 'head', 'coordinator', 'admin', 'dean', 'director', 'lead', 'coverage'];
-    return leadershipKeywords.some(kw => role.includes(kw) || pos.includes(kw));
-  }, [profile]);
+  const isLeadership = useMemo(() => isLeadershipProfile(profile), [profile]);
 
   // Load teacher's personal schedules
   useEffect(() => {
-    async function loadTeacherSchedules() {
-      if (!profile) return;
-      const email = (profile.email || '').toLowerCase().trim();
-      const facId = (profile.faculty_id || '').toLowerCase().trim();
-      const facRecId = profile.faculty_record_id ? String(profile.faculty_record_id) : '';
-      const fullName = `${profile.first_name || ''} ${profile.last_name || ''}`.toLowerCase().trim();
-
-      const { data } = await supabase
-        .from('schedules')
-        .select('*')
-        .order('day_of_week')
-        .order('time_start');
-
-      if (data) {
-        const syMatches = (s) => {
-          if (!currentSy) return true;
-          if (s.school_year_id && currentSy.id) return String(s.school_year_id) === String(currentSy.id);
-          if (s.school_year && currentSy.year_label) return s.school_year === currentSy.year_label;
-          return true;
-        };
-        const mySch = data.filter(s => {
-          const t = (s.teacher || '').toLowerCase().trim();
-          const fId = String(s.faculty_id ?? '').toLowerCase().trim();
-          const fRecId = s.faculty_record_id ? String(s.faculty_record_id) : '';
-          const tn = (s.teacher_name || '').toLowerCase().trim();
-
-          const matchesTeacher = (
-            (email && (t === email || tn === email)) ||
-            (facId && (fId === facId || t === facId)) ||
-            (facRecId && (fRecId === facRecId || fId === facRecId)) ||
-            (fullName && (t === fullName || tn === fullName))
-          );
-          return matchesTeacher && syMatches(s);
-        });
-        setTeacherSchedules(mySch);
-      }
-    }
-    loadTeacherSchedules();
-  }, [supabase, profile, currentSy]);
-
-  // Load sections for selected grade level
-  useEffect(() => {
-    async function loadSections() {
-      if (!gradeFilter) {
-        setAvailableSections([]);
-        return;
-      }
-      let secQuery = supabase
-        .from('sections')
-        .select('id, section_name, grade_level, adviser_id')
-        .eq('grade_level', Number(gradeFilter))
-        .eq('status', 'Active')
-        .order('section_name');
-
-      if (currentSy?.id) {
-        secQuery = secQuery.eq('school_year_id', currentSy.id);
-      }
-
-      const { data } = await secQuery;
-
-      const seen = new Set();
-      const unique = (data || []).filter(sec => {
-        const name = cleanSectionName(sec.section_name, sec.grade_level).toLowerCase().trim();
-        if (!name || seen.has(name)) return false;
-        seen.add(name);
-        return true;
+    let ignore = false;
+    fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear)
+      .then(mySch => {
+        if (!ignore) setTeacherSchedules(mySch);
+      })
+      .catch(() => {
+        if (!ignore) setTeacherSchedules([]);
       });
-      setAvailableSections(unique);
-    }
-    loadSections();
+    return () => { ignore = true; };
+  }, [supabase, profile, currentSy, isHistoricalYear]);
+
+  // Load active sections (for selected grade, or all active sections across grades)
+  useEffect(() => {
+    let ignore = false;
+    fetchSySections(supabase, currentSy, gradeFilter)
+      .then(secs => {
+        if (!ignore) setAvailableSections(secs);
+      })
+      .catch(() => {
+        if (!ignore) setAvailableSections([]);
+      });
+    return () => { ignore = true; };
   }, [supabase, gradeFilter, currentSy]);
 
-  // Check if current teacher is the designated class adviser for the selected section
+  const { section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
+
   const isAdvisoryForSection = useMemo(() => {
-    if (!profile || !sectionFilter || !availableSections.length) return false;
-    const currentSection = availableSections.find(sec =>
-      cleanSectionName(sec.section_name, gradeFilter).toLowerCase().trim() === cleanSectionName(sectionFilter, gradeFilter).toLowerCase().trim()
-    );
-    if (!currentSection) return false;
+    if (!gradeFilter || !activeSecLabel) return false;
+    return isAdviserForClass(profile, availableSections, gradeFilter, activeSecLabel);
+  }, [profile, availableSections, gradeFilter, activeSecLabel]);
 
-    const facRecId = profile.faculty_record_id ? String(profile.faculty_record_id) : '';
-    const facId = (profile.faculty_id || '').toLowerCase().trim();
-    const secAdv = currentSection.adviser_id ? String(currentSection.adviser_id) : '';
-
-    return (
-      (facRecId && secAdv === facRecId) ||
-      (facId && secAdv.toLowerCase() === facId) ||
-      (!secAdv && profile.adviser_grade_level && Number(profile.adviser_grade_level) === Number(gradeFilter) && (profile.role === 'Adviser' || profile.role === 'Both'))
-    );
-  }, [profile, sectionFilter, availableSections, gradeFilter]);
-
-  // Check if current teacher is assigned in schedules for this grade, subject, and section
-  const isAssignedTeacher = useMemo(() => {
-    if (!teacherSchedules.length || !gradeFilter || !subject) return false;
-    const gl = Number(gradeFilter);
-    const cleanSubj = subject.toLowerCase().trim();
-
-    return teacherSchedules.some(sch => {
-      if (Number(sch.grade_level) !== gl) return false;
-      if ((sch.subject || '').toLowerCase().trim() !== cleanSubj) return false;
-
-      if (sectionFilter) {
-        if (!sch.section_name) return true; // grade-wide schedule assignment
-        return cleanSectionName(sch.section_name, gl).toLowerCase().trim() === cleanSectionName(sectionFilter, gl).toLowerCase().trim();
-      }
-
-      // If "All Sections" is chosen, teacher is only authorized if schedule has no section restriction (grade-wide)
-      return !sch.section_name;
-    });
-  }, [teacherSchedules, gradeFilter, subject, sectionFilter]);
-
-  // Combined authorization check
-  const isAuthorizedToGrade = Boolean(isLeadership || isAssignedTeacher || isAdvisoryForSection);
-
-  // Auto-select assigned section once per (grade, subject) change if teacher has one assigned section
-  const lastAutoKeyRef = useRef('');
+  // Look up officially assigned teacher when a grade/section/subject read-only view is selected
   useEffect(() => {
-    const key = `${gradeFilter}::${subject}`;
-    if (!gradeFilter || !subject || isLeadership) {
-      if (!gradeFilter || !subject) lastAutoKeyRef.current = '';
-      return;
-    }
-    if (lastAutoKeyRef.current === key) return;
-    lastAutoKeyRef.current = key;
-    if (sectionFilter) return;
-
-    const gl = Number(gradeFilter);
-    const cleanSubj = subject.toLowerCase().trim();
-    const matchingSchedules = teacherSchedules.filter(sch =>
-      Number(sch.grade_level) === gl &&
-      (sch.subject || '').toLowerCase().trim() === cleanSubj &&
-      sch.section_name
-    );
-    if (matchingSchedules.length === 1) {
-      const targetSec = cleanSectionName(matchingSchedules[0].section_name, gl);
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs once per grade/subject pair
-      setSectionFilter(targetSec);
-    }
-  }, [gradeFilter, subject, sectionFilter, teacherSchedules, isLeadership]);
-
-  // Look up who the officially assigned teacher is for this section and subject (for informative notices)
-  const [assignedTeacherInfo, setAssignedTeacherInfo] = useState(null);
-
-  useEffect(() => {
+    let ignore = false;
     async function checkAssignedTeacher() {
-      if (!gradeFilter || !subject || !sectionFilter) {
-        setAssignedTeacherInfo(null);
+      if (!gradeFilter || !subject || !activeSecLabel) {
+        if (!ignore) setAssignedTeacherInfo(null);
         return;
       }
       const gl = Number(gradeFilter);
       let q = supabase
         .from('schedules')
-        .select('teacher, teacher_name, faculty_id, section_name')
+        .select('teacher, teacher_name, faculty_id, section_name, subject')
         .eq('grade_level', gl)
-        .eq('subject', subject);
+        .ilike('subject', subject.trim());
 
       if (currentSy?.id) {
         q = q.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`);
       }
 
       const { data } = await q;
+      if (ignore) return;
       if (data && data.length > 0) {
-        const secLower = cleanSectionName(sectionFilter, gl).toLowerCase().trim();
+        const secLower = cleanSectionName(activeSecLabel, gl).toLowerCase().trim();
         const match = data.find(s => {
           if (!s.section_name) return true;
           return cleanSectionName(s.section_name, gl).toLowerCase().trim() === secLower;
         });
-        if (match) {
-          setAssignedTeacherInfo(match.teacher_name || match.teacher || match.faculty_id || 'Another Faculty Member');
-        } else {
-          setAssignedTeacherInfo(null);
-        }
+        setAssignedTeacherInfo(match ? (match.teacher_name || match.teacher || match.faculty_id || 'Another Faculty Member') : null);
       } else {
         setAssignedTeacherInfo(null);
       }
     }
     checkAssignedTeacher();
-  }, [supabase, gradeFilter, subject, sectionFilter, currentSy]);
+    return () => { ignore = true; };
+  }, [supabase, gradeFilter, subject, activeSecLabel, currentSy]);
 
-  const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
-  const { wwWeight, ptWeight, qaWeight } = useMemo(
-    () => getDepEdSubjectWeights(gradeFilter, subject, activePolicy, academicPolicies),
-    [gradeFilter, subject, activePolicy, academicPolicies]
-  );
-
+  // Load students immediately (even when gradeFilter or subject is empty!) + load grades for selected quarter
   useEffect(() => {
     let ignore = false;
-    async function load() {
-      if (!gradeFilter || !subject || !quarter) return;
-      setLoading(true);
-      setSaveError('');
-
-      const glNum = Number(gradeFilter);
-      const targetSecNorm = sectionFilter
-        ? cleanSectionName(sectionFilter, gradeFilter).toLowerCase().trim()
-        : '';
-      const excludedStatuses = ['archived', 'inactive', 'dropped', 'transferred', 'transferred out', 'graduated'];
-
-      let studs = [];
-      let usedEnrollmentRoster = false;
-
-      if (currentSy?.id) {
-        const [{ data: enrRows }, { data: sySecs }] = await Promise.all([
-          supabase
-            .from('enrollments')
-            .select('student_record_id, grade_level, section_id, enrollment_status')
-            .eq('school_year_id', currentSy.id)
-            .eq('grade_level', glNum),
-          supabase
-            .from('sections')
-            .select('id, section_name')
-            .eq('school_year_id', currentSy.id),
-        ]);
-
-        const activeEnrs = (enrRows || []).filter(
-          e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
-        );
-        if (activeEnrs.length > 0) {
-          usedEnrollmentRoster = true;
-          const enrIds = Array.from(new Set(activeEnrs.map(e => e.student_record_id).filter(Boolean)));
-          const { data: enrStuds, error: enrStudErr } = await supabase
-            .from('students')
-            .select('student_record_id, student_id, lrn_id, first_name, last_name, section_name, status, is_archived')
-            .in('student_record_id', enrIds)
-            .order('last_name');
-
-          if (enrStudErr) {
-            console.error('Error loading enrolled students:', enrStudErr);
-            if (!ignore) setLoading(false);
-            return;
-          }
-
-          const secById = new Map((sySecs || []).map(s => [String(s.id), s.section_name]));
-          const enrByStu = new Map(activeEnrs.map(e => [e.student_record_id, e]));
-          studs = (enrStuds || [])
-            .map(s => {
-              const e = enrByStu.get(s.student_record_id);
-              const resolvedSec = e?.section_id ? secById.get(String(e.section_id)) : null;
-              return {
-                ...s,
-                section_name: resolvedSec || (isHistoricalYear ? '' : s.section_name),
-              };
-            })
-            .filter(s => {
-              if (!isHistoricalYear) {
-                if (s.is_archived || excludedStatuses.includes((s.status || 'Active').toLowerCase())) return false;
-              }
-              if (!targetSecNorm) return true;
-              return cleanSectionName(s.section_name, gradeFilter).toLowerCase().trim() === targetSecNorm;
-            });
-        }
-      }
-
-      if (!usedEnrollmentRoster && !isHistoricalYear) {
-        const { data: allStuds, error: studsError } = await supabase
-          .from('students')
-          .select('student_record_id, student_id, lrn_id, first_name, last_name, section_name, status, is_archived')
-          .eq('grade_level', glNum)
-          .order('last_name');
-
-        if (studsError) {
-          console.error('Error loading students:', studsError);
-          if (!ignore) setLoading(false);
-          return;
-        }
-
-        studs = (allStuds ?? []).filter(s => {
-          if (s.is_archived || excludedStatuses.includes((s.status || 'Active').toLowerCase())) return false;
-          if (!targetSecNorm) return true;
-          return cleanSectionName(s.section_name, gradeFilter).toLowerCase().trim() === targetSecNorm;
-        });
-      }
+    async function loadRosterAndGrades() {
+      const studs = await fetchScopedStudents({
+        supabase,
+        currentSy,
+        isHistoricalYear,
+        gradeFilter,
+        sectionFilter,
+        search,
+      });
 
       const ids = studs.map(s => s.student_record_id).filter(Boolean);
-      let existing = [];
-      if (ids.length > 0) {
+      const map = {};
+      const summaries = {};
+
+      if (ids.length > 0 && quarter) {
         let gQuery = supabase
           .from('grades')
-          .select('grade_id, student_record_id, written_works, performance_tasks, quarterly_assessment, participation, quarter_grade, remarks, school_year, school_year_id')
-          .eq('subject', subject)
+          .select('grade_id, student_record_id, subject, written_works, performance_tasks, quarterly_assessment, participation, quarter_grade, remarks, school_year, school_year_id')
           .eq('quarter', quarter)
           .in('student_record_id', ids);
+
+        if (subject) {
+          gQuery = gQuery.eq('subject', subject);
+        }
 
         if (currentSy?.id && currentSy?.year_label) {
           gQuery = gQuery.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`);
@@ -594,36 +404,131 @@ export default function TeacherGradesPage() {
         if (gradesError) {
           console.error('Error loading grades:', gradesError);
         }
-        existing = gData ?? [];
-      }
+        const existing = gData ?? [];
 
-      const map = {};
-      existing.forEach(g => {
-        const computed = computeGradeRow(g, wwWeight, ptWeight, qaWeight);
-        map[g.student_record_id] = {
-          ...g,
-          initial_grade: computed.initial_grade,
-          quarter_grade: g.quarter_grade ?? computed.quarter_grade,
-        };
-      });
-      studs.forEach(s => {
-        if (!map[s.student_record_id]) {
-          map[s.student_record_id] = { written_works: '', performance_tasks: '', quarterly_assessment: '', participation: '', initial_grade: '', quarter_grade: '', remarks: '' };
+        if (subject) {
+          const stuById = new Map(studs.map(s => [s.student_record_id, s]));
+          existing.forEach(g => {
+            const stu = stuById.get(g.student_record_id);
+            const gl = stu?.grade_level || gradeFilter;
+            const { wwWeight, ptWeight, qaWeight } = getDepEdSubjectWeights(gl, subject, activePolicy, academicPolicies);
+            const computed = computeGradeRow(g, wwWeight, ptWeight, qaWeight);
+            map[g.student_record_id] = {
+              ...g,
+              initial_grade: computed.initial_grade,
+              quarter_grade: g.quarter_grade ?? computed.quarter_grade,
+            };
+          });
+          studs.forEach(s => {
+            if (!map[s.student_record_id]) {
+              map[s.student_record_id] = {
+                written_works: '',
+                performance_tasks: '',
+                quarterly_assessment: '',
+                participation: '',
+                initial_grade: '',
+                quarter_grade: '',
+                remarks: '',
+              };
+            }
+          });
+        } else {
+          existing.forEach(g => {
+            if (!summaries[g.student_record_id]) summaries[g.student_record_id] = [];
+            summaries[g.student_record_id].push({
+              subject: g.subject,
+              quarter_grade: g.quarter_grade,
+            });
+          });
         }
-      });
+      }
 
       if (!ignore) {
         setStudents(studs);
         setGradeMap(map);
+        setSummaryMap(summaries);
+        setSaveError('');
         setLoading(false);
       }
     }
-    load();
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, subject, quarter, sectionFilter, currentSy, isHistoricalYear, wwWeight, ptWeight, qaWeight]);
 
-  function updateGrade(studentId, field, value) {
+    loadRosterAndGrades().catch(() => {
+      if (!ignore) setLoading(false);
+    });
+    return () => { ignore = true; };
+  }, [supabase, gradeFilter, subject, quarter, sectionFilter, search, currentSy, isHistoricalYear, activePolicy, academicPolicies]);
+
+  const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
+
+  const authorizedStudentIds = useMemo(() => {
+    const allowed = new Set();
+    if (!subject) return allowed;
+    for (const s of students) {
+      if (canTeacherEditStudent({
+        profile,
+        teacherSchedules,
+        sectionsList: availableSections,
+        student: s,
+        requireSubject: subject,
+      })) {
+        allowed.add(s.student_record_id);
+      }
+    }
+    return allowed;
+  }, [students, subject, profile, teacherSchedules, availableSections]);
+
+  const authorizedCount = authorizedStudentIds.size;
+  const isAuthorizedToGrade = Boolean(subject && authorizedCount > 0);
+
+  // Determine uniform weights display (or per-grade label when mixed grades are visible)
+  const displayWeights = useMemo(() => {
+    if (!subject) return null;
+    if (gradeFilter) {
+      return {
+        isUniform: true,
+        ...getDepEdSubjectWeights(gradeFilter, subject, activePolicy, academicPolicies),
+      };
+    }
+    const distinctGrades = Array.from(new Set(students.map(s => Number(s.grade_level)).filter(Boolean)));
+    if (distinctGrades.length === 0) {
+      return {
+        isUniform: true,
+        ...getDepEdSubjectWeights('', subject, activePolicy, academicPolicies),
+      };
+    }
+    const first = getDepEdSubjectWeights(distinctGrades[0], subject, activePolicy, academicPolicies);
+    const allMatch = distinctGrades.every(gl => {
+      const w = getDepEdSubjectWeights(gl, subject, activePolicy, academicPolicies);
+      return w.wwWeight === first.wwWeight && w.ptWeight === first.ptWeight && w.qaWeight === first.qaWeight;
+    });
+    return allMatch ? { isUniform: true, ...first } : { isUniform: false, ...first };
+  }, [subject, gradeFilter, students, activePolicy, academicPolicies]);
+
+  function autoPickSingleSection(nextGrade, nextSubject) {
+    if (!nextGrade || !nextSubject || isLeadership) return '';
+    const gl = Number(nextGrade);
+    const cleanSubj = nextSubject.toLowerCase().trim();
+    const matches = teacherSchedules.filter(sch =>
+      Number(sch.grade_level) === gl &&
+      (sch.subject || '').toLowerCase().trim() === cleanSubj &&
+      sch.section_name
+    );
+    if (matches.length === 1) {
+      const cleanSec = cleanSectionName(matches[0].section_name, gl);
+      return `${gl}::${cleanSec}`;
+    }
+    return '';
+  }
+
+  function updateGrade(student, field, value) {
     setSaveError('');
+    const studentId = student.student_record_id;
+    const { wwWeight, ptWeight, qaWeight } = getDepEdSubjectWeights(
+      student.grade_level || gradeFilter,
+      subject,
+      activePolicy,
+      academicPolicies
+    );
     setGradeMap(prev => {
       const updated = { ...prev[studentId], [field]: value };
       const computed = computeGradeRow(updated, wwWeight, ptWeight, qaWeight);
@@ -639,13 +544,18 @@ export default function TeacherGradesPage() {
       alert(`Cannot edit grades for archived S.Y. ${currentSy?.year_label}. Past school years are read-only.`);
       return;
     }
-    if (!isAuthorizedToGrade) {
-      alert("Grade editing is restricted to assigned section teachers. Please contact school leadership for coverage or administrative authorization.");
+    if (gradingLocked) {
+      alert('Grading is currently locked for this quarter.');
+      return;
+    }
+    const targetStudents = students.filter(s => authorizedStudentIds.has(s.student_record_id));
+    if (targetStudents.length === 0) {
+      alert('Grade editing is restricted to assigned section teachers. Please contact school leadership for coverage or administrative authorization.');
       return;
     }
 
     const scoreFields = ['written_works', 'performance_tasks', 'quarterly_assessment', 'participation'];
-    for (const s of students) {
+    for (const s of targetStudents) {
       const g = gradeMap[s.student_record_id] || {};
       for (const f of scoreFields) {
         if (g[f] === '' || g[f] === null || g[f] === undefined) continue;
@@ -670,7 +580,7 @@ export default function TeacherGradesPage() {
       hasVal(g.quarter_grade) ||
       Boolean(String(g.remarks ?? '').trim());
 
-    const rows = students
+    const rows = targetStudents
       .filter(s => hasAnyData(gradeMap[s.student_record_id] || {}))
       .map(s => {
         const g = gradeMap[s.student_record_id] || {};
@@ -689,7 +599,7 @@ export default function TeacherGradesPage() {
         };
       });
 
-    const idsToDelete = students
+    const idsToDelete = targetStudents
       .map(s => gradeMap[s.student_record_id])
       .filter(g => g?.grade_id && !hasAnyData(g))
       .map(g => g.grade_id);
@@ -728,7 +638,6 @@ export default function TeacherGradesPage() {
       }
       if (finalError) throw finalError;
 
-      // Refresh gradeMap with persisted grade_id values so newly saved rows can be cleared later if needed
       if (rows.length > 0 || idsToDelete.length > 0) {
         setGradeMap(prev => {
           const next = { ...prev };
@@ -750,6 +659,8 @@ export default function TeacherGradesPage() {
     }
   }
 
+  const activeQuarterLabel = availableQuarters.find(q => q.key === quarter)?.label || QUARTER_LABELS[quarter] || quarter;
+  const hasFilters = Boolean(gradeFilter || sectionFilter || subject || search.trim());
   const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
 
   return (
@@ -778,6 +689,15 @@ export default function TeacherGradesPage() {
                 </span>
               )}
             </h2>
+            {hasFilters && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => { setGrade(''); setSectionFilter(''); setSubject(''); setSearch(''); setCustomSubjectMode(false); }}
+              >
+                Clear Filters
+              </button>
+            )}
           </div>
 
           {/* Quick-Select from My Teaching Schedules */}
@@ -805,10 +725,11 @@ export default function TeacherGradesPage() {
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 {teacherSchedules.map(sch => {
                   const schSecClean = sch.section_name ? cleanSectionName(sch.section_name, sch.grade_level) : '';
+                  const schToken = schSecClean ? `${sch.grade_level}::${schSecClean}` : '';
                   const isSelected =
                     String(gradeFilter) === String(sch.grade_level) &&
                     subject === sch.subject &&
-                    (!schSecClean || cleanSectionName(sectionFilter, gradeFilter).toLowerCase().trim() === schSecClean.toLowerCase().trim());
+                    (!schSecClean || activeSecLabel.toLowerCase().trim() === schSecClean.toLowerCase().trim());
                   return (
                     <button
                       key={sch.schedule_id}
@@ -816,7 +737,7 @@ export default function TeacherGradesPage() {
                       onClick={() => {
                         setGrade(String(sch.grade_level || ''));
                         setSubject(sch.subject || '');
-                        setSectionFilter(schSecClean);
+                        setSectionFilter(schToken);
                       }}
                       className={`btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
                       style={{ fontSize: '12px', padding: '4px 10px' }}
@@ -830,55 +751,66 @@ export default function TeacherGradesPage() {
             </div>
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '16px', alignItems: 'flex-end' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '14px', alignItems: 'flex-end' }}>
             {/* Grade Level */}
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Grade Level</label>
-              <select className="filter-select" style={{ width: '100%' }} value={gradeFilter} onChange={e => { setGrade(e.target.value); setSubject(''); setSectionFilter(''); }}>
-                <option value="">Select Grade</option>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={gradeFilter}
+                onChange={e => {
+                  const newGrade = e.target.value;
+                  setGrade(newGrade);
+                  setSectionFilter('');
+                  if (subject && !customSubjectMode) {
+                    const matchedSec = autoPickSingleSection(newGrade, subject);
+                    if (matchedSec) setSectionFilter(matchedSec);
+                  }
+                }}
+              >
+                <option value="">All Grades</option>
                 {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
               </select>
             </div>
 
-            {/* Section Filter */}
+            {/* Section Filter (always enabled) */}
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Section</label>
               <select
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={sectionFilter}
-                onChange={e => setSectionFilter(e.target.value)}
-                disabled={!gradeFilter}
+                onChange={e => {
+                  const val = e.target.value;
+                  const parsed = parseSectionFilterToken(val);
+                  if (!gradeFilter && parsed.grade) setGrade(parsed.grade);
+                  setSectionFilter(val);
+                }}
               >
                 <option value="">
                   {isLeadership ? 'All Sections' : 'All Sections (Overview)'}
                 </option>
                 {availableSections.map(sec => {
-                  const displayName = cleanSectionName(sec.section_name, gradeFilter);
+                  const displayName = cleanSectionName(sec.section_name, sec.grade_level);
+                  const token = `${sec.grade_level}::${displayName}`;
+                  const labelBase = gradeFilter ? displayName : formatGradeSection(sec.grade_level, displayName);
                   let tag = '';
-                  if (!isLeadership) {
-                    const secNameLower = displayName.toLowerCase().trim();
+                  if (!isLeadership && subject) {
                     const isSecAssigned = teacherSchedules.some(sch => {
-                      if (Number(sch.grade_level) !== Number(gradeFilter)) return false;
-                      if (subject && (sch.subject || '').toLowerCase().trim() !== subject.toLowerCase().trim()) return false;
+                      if (Number(sch.grade_level) !== Number(sec.grade_level)) return false;
+                      if ((sch.subject || '').toLowerCase().trim() !== subject.toLowerCase().trim()) return false;
                       if (!sch.section_name) return true;
-                      return cleanSectionName(sch.section_name, gradeFilter).toLowerCase().trim() === secNameLower;
+                      return cleanSectionName(sch.section_name, sec.grade_level).toLowerCase().trim() === displayName.toLowerCase().trim();
                     });
-                    const facRecId = profile?.faculty_record_id ? String(profile.faculty_record_id) : '';
-                    const facId = (profile?.faculty_id || '').toLowerCase().trim();
-                    const secAdv = sec.adviser_id ? String(sec.adviser_id) : '';
-                    const isAdviser =
-                      (facRecId && secAdv === facRecId) ||
-                      (facId && secAdv.toLowerCase() === facId) ||
-                      (!secAdv && profile?.adviser_grade_level && Number(profile.adviser_grade_level) === Number(gradeFilter) && (profile.role === 'Adviser' || profile.role === 'Both'));
-
+                    const isAdv = isAdviserForClass(profile, availableSections, sec.grade_level, displayName);
                     if (isSecAssigned) tag = ' (Assigned)';
-                    else if (isAdviser) tag = ' (Advisory)';
+                    else if (isAdv) tag = ' (Advisory)';
                     else tag = ' (Read-Only)';
                   }
                   return (
-                    <option key={sec.id} value={displayName}>
-                      {displayName}{tag}
+                    <option key={sec.id} value={token}>
+                      {labelBase}{tag}
                     </option>
                   );
                 })}
@@ -915,11 +847,16 @@ export default function TeacherGradesPage() {
                   style={{ width: '100%' }}
                   value={subject}
                   onChange={e => {
-                    if (e.target.value === '__custom__') {
+                    const val = e.target.value;
+                    if (val === '__custom__') {
                       setCustomSubjectMode(true);
                       setSubject('');
                     } else {
-                      setSubject(e.target.value);
+                      setSubject(val);
+                      if (!sectionFilter && gradeFilter && val) {
+                        const matchedSec = autoPickSingleSection(gradeFilter, val);
+                        if (matchedSec) setSectionFilter(matchedSec);
+                      }
                     }
                   }}
                 >
@@ -941,254 +878,401 @@ export default function TeacherGradesPage() {
                 ))}
               </select>
             </div>
+
+            {/* Search Student */}
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Search Student</label>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <input
+                  className="search-input"
+                  style={{ width: '100%', paddingRight: search ? '32px' : '12px' }}
+                  placeholder="Name, LRN, or ID..."
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    style={{
+                      position: 'absolute',
+                      right: '8px',
+                      background: '#e9ecef',
+                      border: 'none',
+                      color: '#666',
+                      cursor: 'pointer',
+                      borderRadius: '50%',
+                      width: '20px',
+                      height: '20px',
+                      fontSize: '11px',
+                      fontWeight: 'bold',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      lineHeight: '1',
+                    }}
+                    title="Clear search"
+                  >
+                    x
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
 
-        {/* Grades Table */}
-        {gradeFilter && subject ? (
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title">
-                Grade {gradeFilter} — {subject} — {availableQuarters.find(q => q.key === quarter)?.label || quarter}
-              </h2>
-            </div>
+        {/* Grades / Roster Card (Always Visible) */}
+        <div className="card">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
+            <h2 className="card-title">
+              {gradeFilter ? `Grade ${gradeFilter}` : 'All Grades'}
+              {activeSecLabel ? ` (${activeSecLabel})` : ''}
+              {subject ? ` — ${subject}` : ' — Student Grade Overview'}
+              {' — '}
+              {activeQuarterLabel}
+            </h2>
+            <span style={{ fontSize: '13px', color: '#666', fontWeight: '600' }}>
+              {students.length} {students.length === 1 ? 'student' : 'students'}
+            </span>
+          </div>
 
-            {/* Grading Lock Banner */}
-            {gradingLocked && (
+          {/* Grading Lock Banner */}
+          {gradingLocked && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '12px 16px',
+              backgroundColor: '#fff3cd',
+              border: '1px solid #ffc107',
+              borderRadius: '8px',
+              margin: '0 16px 12px 16px',
+              fontSize: '14px',
+              color: '#856404',
+              fontWeight: '600',
+            }}>
+              <IcoLock />
+              {isHistoricalYear
+                ? `Archived School Year (${currentSy?.year_label}): Grade entries are read-only.`
+                : `Grading for the ${activeQuarterLabel} is locked by the administrator. Grade inputs are read-only.`}
+            </div>
+          )}
+
+          {/* Read-Only Authorization Warning Banner (only when Subject IS selected and 0 visible students are authorized) */}
+          {subject && !gradingLocked && students.length > 0 && !isAuthorizedToGrade && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: '12px',
+              padding: '14px 18px',
+              backgroundColor: '#fff8f6',
+              border: '1px solid #fecaca',
+              borderLeft: '5px solid #b91c1c',
+              borderRadius: '8px',
+              margin: '0 16px 14px 16px',
+              fontSize: '13px',
+              color: '#991b1b',
+              lineHeight: '1.5',
+            }}>
+              <div style={{ marginTop: '2px', flexShrink: 0 }}><IcoLock /></div>
+              <div>
+                <strong>Read-Only Mode:</strong> You are not scheduled to teach {activeSecLabel ? <strong>{activeSecLabel}</strong> : 'these students'} for <strong>{subject}</strong>.
+                {assignedTeacherInfo && (
+                  <div style={{ margin: '4px 0', fontSize: '12px', color: '#7f1d1d' }}>
+                    Officially Assigned Faculty: <strong>{assignedTeacherInfo}</strong>
+                  </div>
+                )}
+                <div style={{ marginTop: '4px', fontSize: '12px', color: '#991b1b' }}>
+                  Grade editing is restricted to assigned section teachers unless explicitly authorized by school leadership for coverage or administrative duties.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Leadership Authorization Info Banner */}
+          {subject && isLeadership && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '10px 16px',
+              backgroundColor: '#f0fdf4',
+              border: '1px solid #bbf7d0',
+              borderLeft: '4px solid #16a34a',
+              borderRadius: '8px',
+              margin: '0 16px 12px 16px',
+              fontSize: '12px',
+              color: '#166534',
+            }}>
+              <IcoShield />
+              <span>
+                <strong>Leadership Authorization Active:</strong> You have administrative and coverage grade editing permissions ({profile?.position || profile?.role || 'School Leadership'}).
+              </span>
+            </div>
+          )}
+
+          {/* Advisory Class Notice */}
+          {subject && !isLeadership && isAdvisoryForSection && isAuthorizedToGrade && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '10px 16px',
+              backgroundColor: '#f0fdf4',
+              border: '1px solid #bbf7d0',
+              borderLeft: '4px solid #16a34a',
+              borderRadius: '8px',
+              margin: '0 16px 12px 16px',
+              fontSize: '12px',
+              color: '#166534',
+            }}>
+              <IcoUserCheck />
+              <span>
+                <strong>Class Adviser Authorization:</strong> Grade editing enabled as designated Class Adviser for <strong>{activeSecLabel}</strong>.
+              </span>
+            </div>
+          )}
+
+          {loading ? (
+            <p className="empty-message">Loading students...</p>
+          ) : students.length === 0 ? (
+            <p className="empty-message">No students found matching the selected filters.</p>
+          ) : !subject ? (
+            /* ── Roster Overview Mode (Shown Immediately Before Picking a Subject) ── */
+            <>
+              <div style={{
+                padding: '10px 16px',
+                background: '#fff8f6',
+                borderBottom: '1px solid #f2dede',
+                fontSize: '13px',
+                color: '#8B0000',
+                fontWeight: '500',
+              }}>
+                Select a <strong>Subject</strong> above (or click any recorded subject pill below) to enter or update Written Works, Performance Tasks, and Quarterly Assessment scores.
+              </div>
+              <div className="table-container">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>DepEd LRN</th>
+                      <th>Student Name</th>
+                      <th>Grade &amp; Section</th>
+                      <th>Recorded Subjects ({activeQuarterLabel})</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {students.map((s, i) => {
+                      const recorded = summaryMap[s.student_record_id] ?? [];
+                      return (
+                        <tr key={s.student_record_id}>
+                          <td style={{ color: '#888', width: '36px' }}>{i + 1}</td>
+                          <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
+                          <td style={{ fontWeight: '600', whiteSpace: 'nowrap' }}>{s.first_name} {s.last_name}</td>
+                          <td>
+                            <span style={{
+                              display: 'inline-block',
+                              background: '#f1f3f4',
+                              color: '#333',
+                              padding: '3px 8px',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '600',
+                              whiteSpace: 'nowrap',
+                            }}>
+                              {formatGradeSection(s.grade_level, s.section_name)}
+                            </span>
+                          </td>
+                          <td>
+                            {recorded.length === 0 ? (
+                              <span style={{ fontSize: '12px', color: '#94a3b8', fontStyle: 'italic' }}>
+                                No grades recorded yet
+                              </span>
+                            ) : (
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                {recorded.map(item => (
+                                  <button
+                                    key={item.subject}
+                                    type="button"
+                                    onClick={() => {
+                                      if (!gradeFilter && s.grade_level) setGrade(String(s.grade_level));
+                                      setSubject(item.subject);
+                                    }}
+                                    style={{
+                                      background: '#fff5f5',
+                                      border: '1px solid #f5c2c7',
+                                      color: '#8B0000',
+                                      borderRadius: '6px',
+                                      padding: '2px 8px',
+                                      fontSize: '12px',
+                                      fontWeight: '600',
+                                      cursor: 'pointer',
+                                    }}
+                                    title={`Open ${item.subject} grade entry`}
+                                  >
+                                    {item.subject}{item.quarter_grade != null ? `: ${item.quarter_grade}` : ''}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ) : (
+            /* ── Subject Gradebook Entry Mode ── */
+            <>
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
-                gap: '10px',
-                padding: '12px 16px',
-                backgroundColor: '#fff3cd',
-                border: '1px solid #ffc107',
-                borderRadius: '8px',
-                margin: '0 16px 12px 16px',
-                fontSize: '14px',
-                color: '#856404',
-                fontWeight: '600',
-              }}>
-                <IcoLock />
-                {isHistoricalYear
-                  ? `Archived School Year (${currentSy?.year_label}): Grade entries are read-only.`
-                  : `Grading for the ${availableQuarters.find(q => q.key === quarter)?.label || QUARTER_LABELS[quarter] || quarter} is locked by the administrator. Grade inputs are read-only.`}
-              </div>
-            )}
-
-            {/* Read-Only Authorization Warning Banner */}
-            {!gradingLocked && !isAuthorizedToGrade && (
-              <div style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: '12px',
-                padding: '14px 18px',
-                backgroundColor: '#fff8f6',
-                border: '1px solid #fecaca',
-                borderLeft: '5px solid #b91c1c',
-                borderRadius: '8px',
-                margin: '0 16px 14px 16px',
+                justifyContent: 'space-between',
+                padding: '10px 16px',
+                background: '#f8fafc',
+                borderBottom: '1px solid #e2e8f0',
                 fontSize: '13px',
-                color: '#991b1b',
-                lineHeight: '1.5',
+                color: '#475569',
+                flexWrap: 'wrap',
+                gap: '8px',
               }}>
-                <div style={{ marginTop: '2px', flexShrink: 0 }}>
-                  <IcoLock />
+                <div>
+                  <span style={{ fontWeight: '600', color: '#1e293b' }}>Grading Policy:</span>{' '}
+                  <span>{gradeFilter ? `DepEd Order No. 8 (Grade ${gradeFilter})` : 'DepEd Order No. 8 (Per-Grade Level)'}</span>
+                  <span style={{ margin: '0 8px', color: '#cbd5e1' }}>•</span>
+                  {displayWeights?.isUniform ? (
+                    <span>
+                      Weights: Written <strong>{(displayWeights.wwWeight * 100).toFixed(0)}%</strong> | Performance <strong>{(displayWeights.ptWeight * 100).toFixed(0)}%</strong> | Exam <strong>{(displayWeights.qaWeight * 100).toFixed(0)}%</strong>
+                    </span>
+                  ) : (
+                    <span>Weights vary automatically by each student&apos;s grade level</span>
+                  )}
+                  <span style={{ margin: '0 8px', color: '#cbd5e1' }}>•</span>
+                  <span style={{ fontSize: '12px', color: '#64748b' }}>Quarter Grade calculates once WW, PT, and QA are entered.</span>
                 </div>
                 <div>
-                  <strong>Read-Only Mode:</strong> You are not scheduled to teach {sectionFilter ? <strong>{sectionFilter}</strong> : 'all sections'} for <strong>{subject}</strong>.
-                  {assignedTeacherInfo && (
-                    <div style={{ margin: '4px 0', fontSize: '12px', color: '#7f1d1d' }}>
-                      Officially Assigned Faculty: <strong>{assignedTeacherInfo}</strong>
-                    </div>
-                  )}
-                  <div style={{ marginTop: '4px', fontSize: '12px', color: '#991b1b' }}>
-                    Grade editing is restricted to assigned section teachers unless explicitly authorized by school leadership for specific administrative or coverage duties.
-                  </div>
-                  {!sectionFilter && availableSections.length > 0 && (
-                    <div style={{ marginTop: '4px', fontSize: '12px', color: '#b91c1c' }}>
-                      Tip: Please select your assigned section from the Section dropdown above to enter grades.
-                    </div>
-                  )}
+                  Passing Mark: <strong style={{ color: '#137333' }}>{passingMark}</strong>
                 </div>
               </div>
-            )}
-
-            {/* Leadership Authorization Info Banner */}
-            {isLeadership && (
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '10px',
-                padding: '10px 16px',
-                backgroundColor: '#f0fdf4',
-                border: '1px solid #bbf7d0',
-                borderLeft: '4px solid #16a34a',
-                borderRadius: '8px',
-                margin: '0 16px 12px 16px',
-                fontSize: '12px',
-                color: '#166534',
-              }}>
-                <IcoShield />
-                <span>
-                  <strong>Leadership Authorization Active:</strong> You have administrative and coverage grade editing permissions ({profile?.position || profile?.role || 'School Leadership'}).
-                </span>
-              </div>
-            )}
-
-            {/* Advisory Class Notice */}
-            {!isLeadership && isAdvisoryForSection && !isAssignedTeacher && (
-              <div style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '10px',
-                padding: '10px 16px',
-                backgroundColor: '#f0fdf4',
-                border: '1px solid #bbf7d0',
-                borderLeft: '4px solid #16a34a',
-                borderRadius: '8px',
-                margin: '0 16px 12px 16px',
-                fontSize: '12px',
-                color: '#166534',
-              }}>
-                <IcoUserCheck />
-                <span>
-                  <strong>Class Adviser Authorization:</strong> Grade editing enabled as designated Class Adviser for <strong>{sectionFilter}</strong>.
-                </span>
-              </div>
-            )}
-            {loading ? (
-              <p className="empty-message">Loading...</p>
-            ) : students.length === 0 ? (
-              <p className="empty-message">No students in this grade level.</p>
-            ) : (
-              <>
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 16px',
-                  background: '#f8fafc',
-                  borderBottom: '1px solid #e2e8f0',
-                  fontSize: '13px',
-                  color: '#475569',
-                  flexWrap: 'wrap',
-                  gap: '8px',
-                }}>
-                  <div>
-                    <span style={{ fontWeight: '600', color: '#1e293b' }}>Grading Policy:</span>{' '}
-                    <span>{gradeFilter ? `DepEd Order No. 8 (Grade ${gradeFilter})` : (activePolicy?.policy_name || 'Standard DepEd Policy')}</span>
-                    <span style={{ margin: '0 8px', color: '#cbd5e1' }}>•</span>
-                    <span>Weights: Written <strong>{(wwWeight * 100).toFixed(0)}%</strong> | Performance <strong>{(ptWeight * 100).toFixed(0)}%</strong> | Exam <strong>{(qaWeight * 100).toFixed(0)}%</strong></span>
-                    <span style={{ margin: '0 8px', color: '#cbd5e1' }}>•</span>
-                    <span style={{ fontSize: '12px', color: '#64748b' }}>Quarter Grade calculates once WW, PT, and QA are entered.</span>
-                  </div>
-                  <div>
-                    Passing Mark: <strong style={{ color: '#137333' }}>{passingMark}</strong>
-                  </div>
-                </div>
-                <div className="table-container">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>#</th><th>DepEd LRN</th><th>Name</th><th>Section</th>
-                        <th>Written Works ({(wwWeight * 100).toFixed(0)}%)</th>
-                        <th>Performance Tasks ({(ptWeight * 100).toFixed(0)}%)</th>
-                        <th>Quarterly Assessment ({(qaWeight * 100).toFixed(0)}%)</th>
-                        <th>Participation</th>
-                        <th>Initial Grade</th>
-                        <th style={{ color: '#8B0000' }}>Quarter Grade</th>
-                        <th>Remarks</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {students.map((s, i) => {
-                        const g = gradeMap[s.student_record_id] ?? {};
-                        const qg = parseFloat(g.quarter_grade);
-                        const isPassing = !isNaN(qg) && qg >= passingMark;
-                        return (
-                          <tr key={s.student_record_id}>
-                            <td style={{ color: '#888' }}>{i + 1}</td>
-                            <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
-                            <td style={{ fontWeight: '600', whiteSpace: 'nowrap' }}>{s.first_name} {s.last_name}</td>
-                            <td>{s.section_name ?? '—'}</td>
-                            {['written_works', 'performance_tasks', 'quarterly_assessment', 'participation'].map(field => (
-                              <td key={field}>
-                                <input
-                                  type="number" min="0" max="100" step="0.01"
-                                  value={g[field] ?? ''}
-                                  onChange={e => updateGrade(s.student_record_id, field, e.target.value)}
-                                  disabled={gradingLocked || !isAuthorizedToGrade}
-                                  style={{
-                                    width: '70px', padding: '6px 8px', border: '1px solid #ddd', borderRadius: '6px', fontSize: '13px', textAlign: 'center',
-                                    ...((gradingLocked || !isAuthorizedToGrade) ? { backgroundColor: '#f5f5f5', cursor: 'not-allowed', opacity: 0.7 } : {}),
-                                  }}
-                                />
-                              </td>
-                            ))}
-                            <td style={{ color: '#555', fontSize: '13px', textAlign: 'center' }}>
-                              {g.initial_grade || '—'}
-                            </td>
-                            <td>
-                              <span style={{
-                                fontWeight: '700', fontSize: '15px',
-                                color: isNaN(qg) ? '#888' : isPassing ? '#28a745' : '#dc3545',
-                              }}>
-                                {g.quarter_grade || '—'}
-                              </span>
-                            </td>
-                            <td>
+              <div className="table-container">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>DepEd LRN</th>
+                      <th>Name</th>
+                      <th>Grade &amp; Section</th>
+                      <th>Written Works {displayWeights?.isUniform ? `(${(displayWeights.wwWeight * 100).toFixed(0)}%)` : ''}</th>
+                      <th>Performance Tasks {displayWeights?.isUniform ? `(${(displayWeights.ptWeight * 100).toFixed(0)}%)` : ''}</th>
+                      <th>Quarterly Assessment {displayWeights?.isUniform ? `(${(displayWeights.qaWeight * 100).toFixed(0)}%)` : ''}</th>
+                      <th>Participation</th>
+                      <th>Initial Grade</th>
+                      <th style={{ color: '#8B0000' }}>Quarter Grade</th>
+                      <th>Remarks</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {students.map((s, i) => {
+                      const g = gradeMap[s.student_record_id] ?? {};
+                      const qg = parseFloat(g.quarter_grade);
+                      const isPassing = !isNaN(qg) && qg >= passingMark;
+                      const canEditRow = !gradingLocked && authorizedStudentIds.has(s.student_record_id);
+                      return (
+                        <tr key={s.student_record_id} style={{ opacity: canEditRow || isLeadership ? 1 : 0.78 }}>
+                          <td style={{ color: '#888' }}>{i + 1}</td>
+                          <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
+                          <td style={{ fontWeight: '600', whiteSpace: 'nowrap' }}>{s.first_name} {s.last_name}</td>
+                          <td>
+                            <span style={{
+                              display: 'inline-block',
+                              background: '#f1f3f4',
+                              color: '#333',
+                              padding: '3px 8px',
+                              borderRadius: '6px',
+                              fontSize: '12px',
+                              fontWeight: '600',
+                              whiteSpace: 'nowrap',
+                            }}>
+                              {formatGradeSection(s.grade_level, s.section_name)}
+                            </span>
+                          </td>
+                          {['written_works', 'performance_tasks', 'quarterly_assessment', 'participation'].map(field => (
+                            <td key={field}>
                               <input
-                                value={g.remarks ?? ''}
-                                onChange={e => setGradeMap(prev => ({ ...prev, [s.student_record_id]: { ...prev[s.student_record_id], remarks: e.target.value } }))}
-                                placeholder="Optional"
-                                disabled={gradingLocked || !isAuthorizedToGrade}
+                                type="number" min="0" max="100" step="0.01"
+                                value={g[field] ?? ''}
+                                onChange={e => updateGrade(s, field, e.target.value)}
+                                disabled={!canEditRow}
                                 style={{
-                                  width: '110px', padding: '6px 8px', border: '1px solid #ddd', borderRadius: '6px', fontSize: '13px',
-                                  ...((gradingLocked || !isAuthorizedToGrade) ? { backgroundColor: '#f5f5f5', cursor: 'not-allowed', opacity: 0.7 } : {}),
+                                  width: '70px', padding: '6px 8px', border: '1px solid #ddd', borderRadius: '6px', fontSize: '13px', textAlign: 'center',
+                                  ...(!canEditRow ? { backgroundColor: '#f5f5f5', cursor: 'not-allowed', opacity: 0.7 } : {}),
                                 }}
                               />
                             </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                          ))}
+                          <td style={{ color: '#555', fontSize: '13px', textAlign: 'center' }}>
+                            {g.initial_grade || '—'}
+                          </td>
+                          <td>
+                            <span style={{
+                              fontWeight: '700', fontSize: '15px',
+                              color: isNaN(qg) ? '#888' : isPassing ? '#28a745' : '#dc3545',
+                            }}>
+                              {g.quarter_grade || '—'}
+                            </span>
+                          </td>
+                          <td>
+                            <input
+                              value={g.remarks ?? ''}
+                              onChange={e => setGradeMap(prev => ({ ...prev, [s.student_record_id]: { ...prev[s.student_record_id], remarks: e.target.value } }))}
+                              placeholder="Optional"
+                              disabled={!canEditRow}
+                              style={{
+                                width: '110px', padding: '6px 8px', border: '1px solid #ddd', borderRadius: '6px', fontSize: '13px',
+                                ...(!canEditRow ? { backgroundColor: '#f5f5f5', cursor: 'not-allowed', opacity: 0.7 } : {}),
+                              }}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {saveError && (
+                <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+                  Error saving grades: {saveError}
                 </div>
-                {saveError && (
-                  <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
-                    Error saving grades: {saveError}
-                  </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center' }}>
+                {gradingLocked && (
+                  <span style={{ fontSize: '13px', color: '#856404', fontWeight: '600' }}>
+                    Grading is locked
+                  </span>
                 )}
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center' }}>
-                  {gradingLocked && (
-                    <span style={{ fontSize: '13px', color: '#856404', fontWeight: '600' }}>
-                      Grading is locked
-                    </span>
-                  )}
-                  {!gradingLocked && !isAuthorizedToGrade && (
-                    <span style={{ fontSize: '13px', color: '#b91c1c', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <IcoLock /> Read-Only: Not assigned to this section
-                    </span>
-                  )}
-                  <button
-                    className="btn btn-primary"
-                    onClick={handleSave}
-                    disabled={saving || gradingLocked || !isAuthorizedToGrade}
-                  >
-                    <IcoSave /> {gradingLocked ? 'Locked' : !isAuthorizedToGrade ? 'Read-Only (Unauthorized)' : saving ? 'Saving...' : saved ? 'Saved!' : 'Save Grades'}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="card">
-            <div style={{ textAlign: 'center', padding: '48px 20px', color: '#888' }}>
-              <IcoGrades />
-              <p style={{ marginTop: '12px' }}>Select a grade level and subject to start entering grades.</p>
-            </div>
-          </div>
-        )}
+                {!gradingLocked && !isAuthorizedToGrade && (
+                  <span style={{ fontSize: '13px', color: '#b91c1c', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <IcoLock /> Read-Only: Not assigned to this section
+                  </span>
+                )}
+                {!gradingLocked && authorizedCount > 0 && authorizedCount < students.length && (
+                  <span style={{ fontSize: '12px', color: '#64748b' }}>
+                    Saving will update your {authorizedCount} assigned {authorizedCount === 1 ? 'student' : 'students'}.
+                  </span>
+                )}
+                <button
+                  className="btn btn-primary"
+                  onClick={handleSave}
+                  disabled={saving || gradingLocked || !isAuthorizedToGrade}
+                >
+                  <IcoSave /> {gradingLocked ? 'Locked' : !isAuthorizedToGrade ? 'Read-Only (Unauthorized)' : saving ? 'Saving...' : saved ? 'Saved!' : 'Save Grades'}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </div>
     </>
   );
