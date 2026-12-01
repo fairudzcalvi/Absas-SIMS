@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { cleanSectionName } from '../../utils/formatters';
+import { fetchTeacherSchedules, canTeacherEditStudent } from '../../utils/teacherRoster';
 
 /* ── Icons ── */
 function IcoStudents() {
@@ -64,10 +65,11 @@ const EMPTY_FORM = {
 };
 
 export default function ClassListPage() {
-  const { supabase, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
+  const { supabase, profile, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
 
   const [students, setStudents]     = useState([]);
+  const [teacherSchedules, setTeacherSchedules] = useState([]);
   const [loading, setLoading]       = useState(true);
   const [gradeFilter, setGrade]         = useState('');
   const [sectionFilter, setSectionFilter] = useState('');
@@ -83,20 +85,24 @@ export default function ClassListPage() {
   const [formError, setFormError]   = useState('');
 
   useEffect(() => {
-    async function loadSections() {
+    async function loadSectionsAndSchedules() {
       try {
-        let secQuery = supabase.from('sections').select('*').order('grade_level');
+        let secQuery = supabase.from('sections').select('*').eq('status', 'Active').order('grade_level');
         if (currentSy?.id) {
           secQuery = secQuery.eq('school_year_id', currentSy.id);
         }
-        const { data } = await secQuery;
+        const [{ data }, scheds] = await Promise.all([
+          secQuery,
+          profile ? fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear) : Promise.resolve([]),
+        ]);
         setSectionsList(data ?? []);
+        setTeacherSchedules(scheds ?? []);
       } catch (err) {
         console.error('Error fetching sections:', err);
       }
     }
-    loadSections();
-  }, [supabase, currentSy]);
+    loadSectionsAndSchedules();
+  }, [supabase, profile, currentSy, isHistoricalYear]);
 
   const loadStudentsList = useCallback(async () => {
     const excludedStatuses = ['archived', 'inactive', 'dropped', 'transferred', 'transferred out', 'graduated'];
@@ -112,22 +118,52 @@ export default function ClassListPage() {
     let list = data ?? [];
     if (currentSy?.id) {
       const [{ data: enrRows }, { data: sySecs }] = await Promise.all([
-        supabase.from('enrollments').select('student_record_id, grade_level, section_id, enrollment_status').eq('school_year_id', currentSy.id),
-        supabase.from('sections').select('id, section_name').eq('school_year_id', currentSy.id),
+        supabase
+          .from('enrollments')
+          .select('student_record_id, grade_level, section_id, enrollment_status, created_at')
+          .eq('school_year_id', currentSy.id)
+          .order('created_at', { ascending: false }),
+        supabase.from('sections').select('id, section_name, grade_level').eq('school_year_id', currentSy.id),
       ]);
-      const activeEnrs = (enrRows || []).filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status));
-      if (activeEnrs.length > 0 || isHistoricalYear) {
-        const secById = new Map((sySecs || []).map(sc => [String(sc.id), sc.section_name]));
-        const enrByStu = new Map(activeEnrs.map(e => [e.student_record_id, e]));
+      const secById = new Map((sySecs || []).map(sc => [String(sc.id), sc]));
+      const latestByStu = new Map();
+      for (const e of enrRows || []) {
+        if (!e.student_record_id || latestByStu.has(e.student_record_id)) continue;
+        latestByStu.set(e.student_record_id, e);
+      }
+      const excludedInSy = new Set();
+      const enrByStu = new Map();
+      for (const e of latestByStu.values()) {
+        if (['Dropped', 'Transferred Out'].includes(e.enrollment_status)) {
+          excludedInSy.add(e.student_record_id);
+        } else {
+          enrByStu.set(e.student_record_id, e);
+        }
+      }
+
+      if (isHistoricalYear) {
         list = list
           .filter(s => enrByStu.has(s.student_record_id))
           .map(s => {
             const e = enrByStu.get(s.student_record_id);
-            const secName = e.section_id ? secById.get(String(e.section_id)) : null;
+            const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
             return {
               ...s,
-              grade_level: e.grade_level ?? s.grade_level,
-              section_name: secName || (isHistoricalYear ? '' : s.section_name),
+              grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
+              section_name: secObj?.section_name || '',
+            };
+          });
+      } else {
+        list = list
+          .filter(s => !excludedInSy.has(s.student_record_id))
+          .map(s => {
+            const e = enrByStu.get(s.student_record_id);
+            if (!e) return s;
+            const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
+            return {
+              ...s,
+              grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
+              section_name: secObj?.section_name || s.section_name,
             };
           });
       }
@@ -249,6 +285,10 @@ export default function ClassListPage() {
     if (!editStudent) return;
     if (isHistoricalYear) {
       setFormError(`Cannot edit students while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
+    if (!canTeacherEditStudent({ profile, teacherSchedules, sectionsList, student: editStudent })) {
+      setFormError('You are only authorized to update students in your advised sections or assigned classes.');
       return;
     }
     if (!form.first_name || !form.last_name) { setFormError('First and last name required.'); return; }
@@ -458,7 +498,7 @@ export default function ClassListPage() {
                     <td>
                       <div style={{ display: 'flex', gap: '4px' }}>
                         <button className="btn btn-secondary btn-sm" style={{ padding: '5px 8px' }} onClick={() => setViewStudent(s)} title="View"><IcoView /></button>
-                        {!isHistoricalYear && (
+                        {!isHistoricalYear && canTeacherEditStudent({ profile, teacherSchedules, sectionsList, student: s }) && (
                           <button className="btn btn-secondary btn-sm" style={{ padding: '5px 8px' }} onClick={() => openEdit(s)} title="Update Contact & Photo"><IcoEdit /></button>
                         )}
                       </div>

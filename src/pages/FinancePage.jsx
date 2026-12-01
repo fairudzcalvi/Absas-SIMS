@@ -341,16 +341,26 @@ export default function FinancePage() {
       setEnrollments(enrData);
 
       // 4. Fetch Student Finances (filtered by selected/current school year if available)
-      let finQuery = supabase.from('student_finances').select('*');
-      if (targetSy?.id) {
+      let finQuery = supabase.from('student_finances').select('*').order('finance_id', { ascending: false });
+      if (targetSy?.id && targetSy?.year_label) {
         finQuery = finQuery.or(`school_year_id.eq.${targetSy.id},school_year.eq.${targetSy.year_label}`);
+      } else if (targetSy?.id) {
+        finQuery = finQuery.eq('school_year_id', targetSy.id);
+      } else if (targetSy?.year_label) {
+        finQuery = finQuery.eq('school_year', targetSy.year_label);
       }
       const { data: finData, error: finErr } = await finQuery;
 
       if (finErr) {
-        // Fallback to all finances if school_year column not present
+        // Fallback if schema differs: filter client-side strictly by selected S.Y.
         const { data: baseFin } = await supabase.from('student_finances').select('*');
-        setFinances(baseFin ?? []);
+        const scopedBaseFin = (baseFin ?? []).filter(f => {
+          if (!targetSy?.id && !targetSy?.year_label) return true;
+          if (targetSy?.id && f.school_year_id) return String(f.school_year_id) === String(targetSy.id);
+          if (targetSy?.year_label && f.school_year) return f.school_year === targetSy.year_label;
+          return !f.school_year_id && !f.school_year && !isHistoricalYear;
+        });
+        setFinances(scopedBaseFin);
       } else {
         setFinances(finData ?? []);
       }
@@ -364,7 +374,7 @@ export default function FinancePage() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currentSy, schoolYears, schoolYearFilter]);
+  }, [supabase, currentSy, schoolYears, schoolYearFilter, isHistoricalYear]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
@@ -374,24 +384,30 @@ export default function FinancePage() {
   /* Build unified student account ledger rows */
   const remainingSchoolMonths = getRemainingSchoolMonths(effectiveSy);
   const isViewingActiveSy = !activeSchoolYear?.id || !effectiveSy?.id || String(effectiveSy.id) === String(activeSchoolYear.id);
+  const isReadOnlySy = Boolean(isHistoricalYear || !isViewingActiveSy);
 
   const pickActiveEnrollment = (stuId) => {
     const matches = enrollments.filter(e => e.student_record_id === stuId);
-    return matches.find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)) || matches[0] || null;
+    const activeEnr = matches.find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)) || null;
+    return {
+      activeEnr,
+      droppedOnly: matches.length > 0 && !activeEnr,
+    };
   };
 
   const studentAccounts = students
     .filter(student => {
       const fin = finances.find(f => f.student_record_id === student.student_record_id);
-      const enrRow = pickActiveEnrollment(student.student_record_id);
+      const { activeEnr, droppedOnly } = pickActiveEnrollment(student.student_record_id);
+      if (droppedOnly && !fin) return false;
       const st = (student.status || 'Active').toLowerCase();
       const isInactiveRecord = Boolean(student.is_archived) || ['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes(st);
-      // Only include inactive/archived records if they actually have a finance/enrollment entry for the selected S.Y.
-      return !isInactiveRecord || Boolean(fin) || Boolean(enrRow);
+      // Only include inactive/archived records if they actually have a finance/active enrollment entry for the selected S.Y.
+      return !isInactiveRecord || Boolean(fin) || Boolean(activeEnr);
     })
     .map(student => {
     const fin = finances.find(f => f.student_record_id === student.student_record_id);
-    const enrRow = pickActiveEnrollment(student.student_record_id);
+    const { activeEnr: enrRow, droppedOnly } = pickActiveEnrollment(student.student_record_id);
 
     const sectionId = enrRow?.section_id || (isViewingActiveSy ? student.current_section_id : '') || '';
     const secObj = sections.find(sec => String(sec.id) === String(sectionId));
@@ -462,7 +478,7 @@ export default function FinancePage() {
       status = 'Partial';
     }
 
-    const inSelectedSy = isViewingActiveSy || Boolean(enrRow) || Boolean(fin);
+    const inSelectedSy = (isViewingActiveSy && !droppedOnly) || Boolean(enrRow) || Boolean(fin);
 
     return {
       student,
@@ -536,6 +552,10 @@ export default function FinancePage() {
 
   /* ── 1. Open Pay Tuition Modal ───────────────────────── */
   function openPaymentModal(acc = null, presetAmount = null, allocationDesc = null) {
+    if (isReadOnlySy) {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before posting new payments.`);
+      return;
+    }
     const fallbackAcc = filteredAccounts[0] || syScopedAccounts[0] || null;
     const chosenAcc = acc || fallbackAcc;
     const targetStudent = chosenAcc ? chosenAcc.student : null;
@@ -563,6 +583,10 @@ export default function FinancePage() {
 
   /* ── 2. Open Other School Fees Modal ──────────────────── */
   function openOtherFeesModal(acc = null) {
+    if (isReadOnlySy) {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before recording other fees.`);
+      return;
+    }
     const fallbackAcc = filteredAccounts[0] || syScopedAccounts[0] || null;
     const chosenAcc = acc || fallbackAcc;
     const targetStudent = chosenAcc ? chosenAcc.student : null;
@@ -605,6 +629,10 @@ export default function FinancePage() {
   /* ── Open Assess / Edit Custom Fees, Discounts & Proration Modal ── */
   function openAssessModal(acc) {
     if (!acc) return;
+    if (isReadOnlySy) {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before editing assessments.`);
+      return;
+    }
     setAssessAccount(acc);
     setAssessForm({
       tuition_fee: String(acc.tuition),
@@ -767,7 +795,8 @@ export default function FinancePage() {
       const amount = Number(otherFeesForm.total_amount);
       const acc = studentAccounts.find(a => a.student.student_record_id === studentId);
 
-      const itemDesc = `${otherFeesForm.fee_name} (${otherFeesForm.quantity}x @ ₱${Number(otherFeesForm.unit_price).toLocaleString()})`;
+      const rawItemDesc = `${otherFeesForm.fee_name} (${otherFeesForm.quantity}x @ ₱${Number(otherFeesForm.unit_price).toLocaleString()})`;
+      const itemDesc = rawItemDesc.length > 150 ? `${rawItemDesc.slice(0, 147)}...` : rawItemDesc;
 
       const syId = effectiveSy?.id || activeSchoolYear?.id || null;
 
@@ -835,23 +864,28 @@ export default function FinancePage() {
       const syLabel = effectiveSy?.year_label || activeSchoolYear?.year_label || '2026-2027';
 
       // Fetch live student_finances row for this student & S.Y. so rapid consecutive payments never overwrite or duplicate rows
-      let liveFinQuery = supabase.from('student_finances').select('*').eq('student_record_id', studentId);
-      if (syId) {
+      let liveFinQuery = supabase.from('student_finances').select('*').eq('student_record_id', studentId).order('finance_id', { ascending: false });
+      if (syId && syLabel) {
         liveFinQuery = liveFinQuery.or(`school_year_id.eq.${syId},school_year.eq.${syLabel}`);
+      } else if (syId) {
+        liveFinQuery = liveFinQuery.eq('school_year_id', syId);
       } else if (syLabel) {
         liveFinQuery = liveFinQuery.eq('school_year', syLabel);
       }
-      const { data: liveFinRows } = await liveFinQuery.limit(1);
+      const { data: liveFinRows, error: liveFinErr } = await liveFinQuery.limit(1);
+      if (liveFinErr) throw liveFinErr;
       const liveFin = (liveFinRows || [])[0] || finances.find(f => f.student_record_id === studentId) || null;
 
       const currentPaid = round2(liveFin?.amount_paid ?? acc?.amountPaid ?? 0);
-      const netAssessment = acc ? acc.netAssessment : round2(Number(liveFin?.tuition_fee || 0) + Number(liveFin?.miscellaneous_fee || 0) - Number(liveFin?.discount_amount || 0));
+      const netAssessment = liveFin
+        ? Math.max(0, round2(Number(liveFin.tuition_fee || 0) + Number(liveFin.miscellaneous_fee || 0) - Number(liveFin.discount_amount || 0)))
+        : (acc ? acc.netAssessment : 0);
       const currentBalance = Math.max(0, round2(netAssessment - currentPaid));
 
-      if (acc && currentBalance <= 0.005) {
+      if (currentBalance <= 0.005) {
         throw new Error('This student already has ₱0.00 remaining assessment balance. Use "Other School Fees" for extra non-tuition items.');
       }
-      if (acc && paymentAmount > currentBalance + 0.01) {
+      if (paymentAmount > currentBalance + 0.01) {
         throw new Error(`Payment amount (${peso(paymentAmount)}) exceeds the remaining assessment balance (${peso(currentBalance)}).`);
       }
 
@@ -960,6 +994,10 @@ export default function FinancePage() {
 
   function handleVoidPayment(payment, targetStudent = null, fromReceiptModal = false) {
     if (!payment) return;
+    if (isReadOnlySy) {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before voiding historical payments.`);
+      return;
+    }
     const stu = targetStudent || (viewHistory ? viewHistory.student : null);
     setVoidTarget({ payment, student: stu, fromReceiptModal });
   }
@@ -977,12 +1015,16 @@ export default function FinancePage() {
       const studentId = payment.student_record_id || (stu ? stu.student_record_id : null);
       const paymentAmount = Number(payment.amount) || 0;
 
-      // 1. Delete payment record from Supabase
+      // 1. Delete payment record from Supabase (never allow an unkeyed delete)
       let delQuery = supabase.from('payments').delete();
       if (payment.payment_id) {
         delQuery = delQuery.eq('payment_id', payment.payment_id);
+      } else if (payment.or_number && studentId) {
+        delQuery = delQuery.eq('or_number', payment.or_number).eq('student_record_id', studentId);
       } else if (payment.or_number) {
         delQuery = delQuery.eq('or_number', payment.or_number);
+      } else {
+        throw new Error('Cannot void payment: missing payment ID and OR number.');
       }
       const { error: delErr } = await delQuery;
       if (delErr) throw delErr;
@@ -1003,13 +1045,15 @@ export default function FinancePage() {
         pf.includes('assessment')
       );
 
+      let recomputedHistoryFinance = null;
       if (isTuition && studentId) {
         const existingFin = finances.find(f => f.student_record_id === studentId);
         if (existingFin) {
           const acc = studentAccounts.find(a => a.student.student_record_id === studentId);
           const newAmountPaid = Math.max(0, round2((Number(existingFin.amount_paid) || 0) - paymentAmount));
           const netAssessment = acc ? acc.netAssessment : round2(Number(existingFin.tuition_fee || 0) + Number(existingFin.miscellaneous_fee || 0) - Number(existingFin.discount_amount || 0));
-          const newStatus = (netAssessment <= 0 || (netAssessment - newAmountPaid) <= 0.005) ? 'paid' : newAmountPaid > 0 ? 'partial' : 'unpaid';
+          const newBalance = Math.max(0, round2(netAssessment - newAmountPaid));
+          const newStatus = (netAssessment <= 0 || newBalance <= 0.005) ? 'paid' : newAmountPaid > 0 ? 'partial' : 'unpaid';
 
           let finQuery = supabase.from('student_finances').update({
             amount_paid: newAmountPaid,
@@ -1018,6 +1062,8 @@ export default function FinancePage() {
 
           if (existingFin.finance_id) {
             finQuery = finQuery.eq('finance_id', existingFin.finance_id);
+          } else if (effectiveSy?.id) {
+            finQuery = finQuery.eq('student_record_id', studentId).eq('school_year_id', effectiveSy.id);
           } else if (effectiveSy?.year_label) {
             finQuery = finQuery.eq('student_record_id', studentId).eq('school_year', effectiveSy.year_label);
           } else {
@@ -1025,7 +1071,17 @@ export default function FinancePage() {
           }
 
           const { error: finErr } = await finQuery;
-          if (finErr) console.warn('Warning: could not update student_finances:', finErr.message);
+          if (finErr) throw new Error(`Payment voided, but updating student balance failed: ${finErr.message}`);
+
+          if (acc) {
+            recomputedHistoryFinance = {
+              ...acc,
+              amountPaid: newAmountPaid,
+              balance: newBalance,
+              status: newStatus === 'paid' ? 'Paid' : newStatus === 'partial' ? 'Partial' : 'Unpaid',
+              monthlyPlan: calculateMonthlyInstallment(newBalance, acc.remainingMonths),
+            };
+          }
         }
       }
 
@@ -1040,7 +1096,7 @@ export default function FinancePage() {
       // 5. Refresh global page data
       await fetchData();
 
-      // 6. If viewing payment history, update history state (strictly scoped to selected S.Y.)
+      // 6. If viewing payment history, update both history list and balance snapshot
       if (viewHistory && viewHistory.student) {
         const { data: updatedPayments } = await supabase
           .from('payments')
@@ -1051,6 +1107,7 @@ export default function FinancePage() {
         setViewHistory(prev => ({
           ...prev,
           payments: filterPaymentsBySelectedSy(updatedPayments),
+          finance: recomputedHistoryFinance || prev.finance,
         }));
       }
 
@@ -1073,7 +1130,7 @@ export default function FinancePage() {
       if (effectiveSy?.year_label && p.school_year) {
         return p.school_year === effectiveSy.year_label;
       }
-      return !isHistoricalYear;
+      return !isHistoricalYear && !isReadOnlySy;
     });
   }
 
@@ -1196,20 +1253,22 @@ export default function FinancePage() {
               <strong>Payment Confirmed:</strong> {successNotice.text}
             </div>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                style={{ fontSize: '12px', padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                onClick={() => {
-                  setViewReceipt({
-                    payment: successNotice.payment,
-                    student: successNotice.student,
-                    finance: successNotice.finance,
-                  });
-                }}
-              >
-                <IcoReceipt /> View / Print Receipt
-              </button>
+              {successNotice.payment && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ fontSize: '12px', padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                  onClick={() => {
+                    setViewReceipt({
+                      payment: successNotice.payment,
+                      student: successNotice.student,
+                      finance: successNotice.finance,
+                    });
+                  }}
+                >
+                  <IcoReceipt /> View / Print Receipt
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSuccessNotice(null)}
@@ -1258,12 +1317,13 @@ export default function FinancePage() {
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: '12px' }}>
             <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-              <button className="btn btn-primary" onClick={() => openPaymentModal(null)}>
+              <button className="btn btn-primary" disabled={isReadOnlySy} onClick={() => openPaymentModal(null)}>
                 <IcoTuition /> Pay Tuition
               </button>
               <button
                 className="btn btn-primary"
                 style={{ background: '#b45309', borderColor: '#b45309' }}
+                disabled={isReadOnlySy}
                 onClick={() => openOtherFeesModal(null)}
               >
                 <IcoOtherFees /> Other School Fees
@@ -1534,25 +1594,28 @@ export default function FinancePage() {
                         <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
                           <button
                             className="btn btn-primary btn-sm"
+                            disabled={isReadOnlySy}
                             onClick={() => openPaymentModal(acc)}
-                            title="Pay Tuition & Issue Official Receipt"
+                            title={isReadOnlySy ? 'Archived S.Y. is read-only' : 'Pay Tuition & Issue Official Receipt'}
                             style={{ padding: '4px 8px', fontSize: '11px' }}
                           >
                             Pay Tuition
                           </button>
                           <button
                             className="btn btn-secondary btn-sm"
+                            disabled={isReadOnlySy}
                             onClick={() => openAssessModal(acc)}
-                            title="Edit Custom/Misc Fees, Stack Discounts & Prorate Transferee Tuition"
+                            title={isReadOnlySy ? 'Archived S.Y. is read-only' : 'Edit Custom/Misc Fees, Stack Discounts & Prorate Transferee Tuition'}
                             style={{ padding: '4px 8px', fontSize: '11px' }}
                           >
                             Fees / Discounts
                           </button>
                           <button
                             className="btn btn-sm"
+                            disabled={isReadOnlySy}
                             onClick={() => openOtherFeesModal(acc)}
-                            title="Pay Books, Uniforms, Lab & Other School Fees"
-                            style={{ background: '#b45309', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', cursor: 'pointer' }}
+                            title={isReadOnlySy ? 'Archived S.Y. is read-only' : 'Pay Books, Uniforms, Lab & Other School Fees'}
+                            style={{ background: isReadOnlySy ? '#ccc' : '#b45309', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', cursor: isReadOnlySy ? 'not-allowed' : 'pointer' }}
                           >
                             Other Fees
                           </button>
@@ -1751,6 +1814,7 @@ export default function FinancePage() {
                     <label>Official Receipt (OR) # *</label>
                     <input
                       value={payForm.or_number}
+                      maxLength={50}
                       onChange={e => setPayForm(f => ({ ...f, or_number: e.target.value }))}
                       required
                     />
@@ -1804,6 +1868,7 @@ export default function FinancePage() {
                     <label>Transaction / Ref Number</label>
                     <input
                       value={payForm.reference_number}
+                      maxLength={100}
                       onChange={e => setPayForm(f => ({ ...f, reference_number: e.target.value }))}
                       placeholder="Optional (e.g. GCash Ref #)"
                     />
@@ -1972,6 +2037,7 @@ export default function FinancePage() {
                     <label>Official Receipt (OR) # *</label>
                     <input
                       value={otherFeesForm.or_number}
+                      maxLength={50}
                       onChange={e => setOtherFeesForm(f => ({ ...f, or_number: e.target.value }))}
                       required
                     />
@@ -2002,6 +2068,7 @@ export default function FinancePage() {
                     <label>Transaction / Ref Number</label>
                     <input
                       value={otherFeesForm.reference_number}
+                      maxLength={100}
                       onChange={e => setOtherFeesForm(f => ({ ...f, reference_number: e.target.value }))}
                       placeholder="Optional (e.g. GCash Ref #)"
                     />
@@ -2372,15 +2439,17 @@ export default function FinancePage() {
               </div>
             </div>
             <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => handleVoidPayment(viewReceipt.payment, viewReceipt.student, true)}
-                title="Void and undo this transaction"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <IcoVoid /> Void Transaction
-              </button>
+              {!isReadOnlySy && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => handleVoidPayment(viewReceipt.payment, viewReceipt.student, true)}
+                  title="Void and undo this transaction"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <IcoVoid /> Void Transaction
+                </button>
+              )}
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button className="btn btn-secondary" onClick={() => setViewReceipt(null)}>Close</button>
                 <button className="btn btn-primary" onClick={() => window.print()}>
@@ -2488,7 +2557,18 @@ export default function FinancePage() {
 
               <div style={{ background: '#f8f9fa', padding: '12px 16px', borderRadius: '8px', border: '1px solid #e0e0e0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                 <div>
-                  <div style={{ fontSize: '12px', color: '#555' }}>Total Amount Paid: <strong>{peso(viewSOA.finance?.amountPaid)}</strong></div>
+                  <div style={{ fontSize: '12px', color: '#555' }}>Total Tuition &amp; Misc Paid: <strong>{peso(viewSOA.finance?.amountPaid)}</strong></div>
+                  {(() => {
+                    const otherFeesPaid = (viewSOA.payments || []).reduce((sum, p) => {
+                      const isOther = /\(\d+x @ ₱/i.test(p.payment_for || '') || (p.remarks || '').toLowerCase().includes('[other_fee]');
+                      return isOther ? sum + (Number(p.amount) || 0) : sum;
+                    }, 0);
+                    return otherFeesPaid > 0 ? (
+                      <div style={{ fontSize: '12px', color: '#b45309', marginTop: '2px' }}>
+                        Other School Fees Paid (Non-Tuition): <strong>{peso(otherFeesPaid)}</strong>
+                      </div>
+                    ) : null;
+                  })()}
                   {viewSOA.finance?.balance > 0 && (
                     <div style={{ fontSize: '12px', color: '#1e40af', marginTop: '4px' }}>
                       Monthly Installment ({viewSOA.finance?.remainingMonths} mos left): <strong>{peso(viewSOA.finance?.monthlyPlan?.perMonth ?? 0)} / mo</strong>
@@ -2570,16 +2650,18 @@ export default function FinancePage() {
                             >
                               <IcoReceipt /> Receipt
                             </button>
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              style={{ padding: '3px 8px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                              onClick={() => handleVoidPayment(p, viewHistory.student, false)}
-                              disabled={voidingPaymentId === (p.payment_id || p.id)}
-                              title="Void and reverse this transaction"
-                            >
-                              <IcoVoid /> {voidingPaymentId === (p.payment_id || p.id) ? 'Voiding...' : 'Void'}
-                            </button>
+                            {!isReadOnlySy && (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                style={{ padding: '3px 8px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                onClick={() => handleVoidPayment(p, viewHistory.student, false)}
+                                disabled={voidingPaymentId === (p.payment_id || p.id)}
+                                title="Void and reverse this transaction"
+                              >
+                                <IcoVoid /> {voidingPaymentId === (p.payment_id || p.id) ? 'Voiding...' : 'Void'}
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

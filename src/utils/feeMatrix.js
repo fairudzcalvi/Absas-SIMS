@@ -151,7 +151,7 @@ export async function fetchFeeMatrix(supabase) {
       polData = (legacyRes.data || []).find(row => {
         try {
           const arr = JSON.parse(row.description);
-          return Array.isArray(arr) && arr.length > 0 && arr[0]?.grade != null;
+          return Array.isArray(arr) && arr.length > 0 && (arr[0]?.grade_level != null || arr[0]?.grade != null);
         } catch {
           return false;
         }

@@ -133,7 +133,7 @@ function formatDateTime(date) {
 
 const QUICK_ACTIONS = [
   { label: 'Enroll Student',      Icon: IcoAddStudent,  path: '/dashboard/enrollment'   },
-  { label: 'Manage Grades',       Icon: IcoGrades,      path: '/dashboard/transcripts'  },
+  { label: 'Class Schedules',     Icon: IcoGrades,      path: '/dashboard/schedules'    },
   { label: 'Record Payment',      Icon: IcoPayment,     path: '/dashboard/finance'      },
   { label: 'Generate Transcript', Icon: IcoTranscript,  path: '/dashboard/transcripts'  },
   { label: 'Master List',         Icon: IcoMasterList,  path: '/dashboard/students'     },
@@ -173,43 +173,63 @@ export default function DashboardPage() {
           : Promise.resolve({ data: [] }),
       ]);
 
+      if (studentsRes.error) console.error('Dashboard students fetch error:', studentsRes.error);
+      if (facultyRes.error) console.error('Dashboard faculty fetch error:', facultyRes.error);
+      if (secRes.error) console.error('Dashboard sections fetch error:', secRes.error);
+      if (enrRes.error) console.error('Dashboard enrollments fetch error:', enrRes.error);
+
       const allStu = studentsRes.data ?? [];
       const activeStu = allStu.filter(s => !s.is_archived && !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes((s.status || 'active').toLowerCase()));
-      const activeStuIds = new Set(activeStu.map(s => s.student_record_id));
       const activeFacCount = (facultyRes.data ?? []).filter(
         f => !f.is_archived && !['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes((f.employment_status || 'active').toLowerCase())
       ).length;
       const syEnrs = enrRes.data ?? [];
-      const uniqueSyEnrIds = new Set(
-        syEnrs
-          .filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status))
-          .filter(e => isHistoricalYear || activeStuIds.has(e.student_record_id))
-          .map(e => e.student_record_id)
-      );
+      const latestByStu = new Map();
+      for (const e of syEnrs) {
+        if (!e.student_record_id || latestByStu.has(e.student_record_id)) continue;
+        latestByStu.set(e.student_record_id, e);
+      }
+      const droppedInSyIds = new Set();
+      const activeSyEnrs = [];
+      for (const e of latestByStu.values()) {
+        if (['Dropped', 'Transferred Out'].includes(e.enrollment_status)) {
+          droppedInSyIds.add(e.student_record_id);
+        } else {
+          activeSyEnrs.push(e);
+        }
+      }
+      const uniqueSyEnrIds = new Set(activeSyEnrs.map(e => e.student_record_id));
+      const activeStudentPopulation = isHistoricalYear
+        ? uniqueSyEnrIds.size
+        : new Set([
+            ...activeStu.filter(s => !droppedInSyIds.has(s.student_record_id)).map(s => s.student_record_id),
+            ...uniqueSyEnrIds,
+          ]).size;
 
-      // If enrollments exist for the selected S.Y., show recent 10 S.Y. enrollments; otherwise recent active students (active year only)
+      // Show latest active S.Y. enrollments (excluding Dropped / Transferred Out), or recent active students if none yet
       const recentList = syEnrs.length > 0
-        ? syEnrs.slice(0, 10).map(e => {
-            const stu = allStu.find(s => s.student_record_id === e.student_record_id) || {};
-            const sec = (secRes.data ?? []).find(sc => sc.id === e.section_id);
-            return {
-              student_record_id: `${e.id}-${e.student_record_id}`,
-              lrn_id: stu.lrn_id,
-              student_id: stu.student_id,
-              first_name: stu.first_name || 'Student',
-              last_name: stu.last_name || '',
-              grade_level: e.grade_level || stu.grade_level,
-              section_name: sec?.section_name || (!isHistoricalYear ? stu.section_name : ''),
-              created_at: e.date_enrolled || e.created_at,
-              status: e.enrollment_status || 'Enrolled',
-            };
-          })
+        ? syEnrs
+            .filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status))
+            .slice(0, 10)
+            .map(e => {
+              const stu = allStu.find(s => s.student_record_id === e.student_record_id) || {};
+              const sec = (secRes.data ?? []).find(sc => sc.id === e.section_id);
+              return {
+                student_record_id: `${e.id}-${e.student_record_id}`,
+                lrn_id: stu.lrn_id,
+                student_id: stu.student_id,
+                first_name: stu.first_name || 'Student',
+                last_name: stu.last_name || '',
+                grade_level: e.grade_level || stu.grade_level,
+                section_name: sec?.section_name || (!isHistoricalYear ? stu.section_name : ''),
+                created_at: e.date_enrolled || e.created_at,
+                status: e.enrollment_status || 'Enrolled',
+              };
+            })
         : (!isHistoricalYear ? activeStu.slice(0, 10) : []);
 
       setStats({
-        students: isHistoricalYear
-          ? uniqueSyEnrIds.size
-          : (uniqueSyEnrIds.size > 0 ? Math.max(activeStu.length, uniqueSyEnrIds.size) : activeStu.length),
+        students: activeStudentPopulation,
         faculty: activeFacCount,
         gradeLevels: 12,
       });
@@ -267,7 +287,7 @@ export default function DashboardPage() {
         <div className="card">
           <div className="card-header">
             <h2 className="card-title"><IcoClock /> Recent Enrollments</h2>
-            <button className="btn btn-secondary" onClick={() => navigate('/dashboard/students')}>
+            <button className="btn btn-secondary" onClick={() => navigate('/dashboard/enrollment')}>
               <IcoEye /> View All
             </button>
           </div>
@@ -291,7 +311,11 @@ export default function DashboardPage() {
                       <td>{s.first_name} {s.last_name}</td>
                       <td>{s.grade_level ? `Grade ${s.grade_level}` : '—'}</td>
                       <td>{cleanSectionName(s.section_name, s.grade_level) || '—'}</td>
-                      <td>{s.created_at ? new Date(s.created_at).toLocaleDateString() : '—'}</td>
+                      <td>
+                        {s.created_at
+                          ? new Date(String(s.created_at).includes('T') ? s.created_at : `${s.created_at}T00:00:00`).toLocaleDateString()
+                          : '—'}
+                      </td>
                       <td><StatusBadge status={s.status} /></td>
                     </tr>
                   ))
@@ -337,10 +361,9 @@ function StatCard({ Icon, value, label, variant }) {
 function StatusBadge({ status }) {
   const s = (status ?? 'active').toLowerCase();
   const cls =
-    s === 'active'     ? 'badge badge-success' :
-    s === 'inactive'   ? 'badge badge-warning' :
-    s === 'graduated'  ? 'badge badge-info'    :
-    s === 'transferred'? 'badge badge-info'    :
-                         'badge badge-info';
+    (s === 'active' || s === 'enrolled' || s === 'approved') ? 'badge badge-success' :
+    (s === 'inactive' || s === 'pending')                    ? 'badge badge-warning' :
+    (s === 'dropped' || s === 'archived')                    ? 'badge badge-danger'  :
+                                                               'badge badge-info';
   return <span className={cls}>{status ?? 'Active'}</span>;
 }

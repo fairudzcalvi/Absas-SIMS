@@ -122,7 +122,7 @@ export default function TeacherSchedulesPage() {
         if (!currentSy) return true;
         if (s.school_year_id && currentSy.id) return s.school_year_id === currentSy.id;
         if (s.school_year && currentSy.year_label) return s.school_year === currentSy.year_label;
-        return true;
+        return !isHistoricalYear;
       };
 
       const isMySchedule = (s) => {
@@ -154,7 +154,7 @@ export default function TeacherSchedulesPage() {
 
     loadSchedules();
     return () => { ignore = true; };
-  }, [supabase, profile, currentSy]);
+  }, [supabase, profile, currentSy, isHistoricalYear]);
 
   // Derived stats (count class sessions across multi-day rows)
   const totalClasses = useMemo(
@@ -166,7 +166,13 @@ export default function TeacherSchedulesPage() {
   }, [schedules]);
 
   const uniqueSections = useMemo(() => {
-    return Array.from(new Set(schedules.map(s => s.section_name).filter(Boolean)));
+    const keys = new Set();
+    for (const s of schedules) {
+      if (!s.section_name) continue;
+      const clean = cleanSectionName(s.section_name, s.grade_level).toLowerCase().trim();
+      keys.add(`${s.grade_level ?? ''}:${clean}`);
+    }
+    return Array.from(keys);
   }, [schedules]);
 
   // Group by day of week & sort chronologically (supports multi-day M-W-F)

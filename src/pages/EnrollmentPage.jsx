@@ -170,10 +170,11 @@ export default function EnrollmentPage() {
 
     try {
       // 1. Fetch Students
-      const { data: stuData } = await supabase
+      const { data: stuData, error: stuErr } = await supabase
         .from('students')
         .select('*')
         .order('last_name', { ascending: true });
+      if (stuErr) throw stuErr;
       setStudents(stuData ?? []);
 
       // 2. Fetch Enrollments
@@ -194,11 +195,10 @@ export default function EnrollmentPage() {
         setEnrollments(enrData ?? []);
       }
 
-      // 3. Fetch Sections (including capacity limit)
+      // 3. Fetch Sections (all statuses for historical lookup; UI dropdown filters Active)
       let secQuery = supabase
         .from('sections')
-        .select('id, grade_level, section_name, room_number, strand_id, max_capacity, status')
-        .eq('status', 'Active');
+        .select('id, grade_level, section_name, room_number, strand_id, max_capacity, status');
       if (currentSy?.id) {
         secQuery = secQuery.eq('school_year_id', currentSy.id);
       }
@@ -212,12 +212,18 @@ export default function EnrollmentPage() {
         .eq('status', 'Active');
       setStrands(strData ?? []);
 
-      // 5. Fetch Scholarships (active & non-archived only)
-      const { data: schData } = await supabase
+      // 5. Fetch Scholarships (active & non-archived only, with fallback if is_archived absent)
+      let { data: schData, error: schErr } = await supabase
         .from('scholarships')
         .select('id, name, code, discount_type, discount_value')
         .eq('is_active', true)
         .not('is_archived', 'eq', true);
+      if (schErr && /is_archived|column|42703/i.test(schErr.message || schErr.code || '')) {
+        ({ data: schData } = await supabase
+          .from('scholarships')
+          .select('id, name, code, discount_type, discount_value')
+          .eq('is_active', true));
+      }
       setScholarships(schData ?? []);
 
       // 6. Fetch Fee Matrix for tuition proration previews
@@ -245,11 +251,12 @@ export default function EnrollmentPage() {
     return enr.enrollment_type || 'Continuing';
   }
 
-  /* Stats calculation (aligned with effective Repeater/Transferee/Continuing tags) */
-  const totalEnrolled  = enrollments.filter(e => e.enrollment_status === 'Enrolled' || e.enrollment_status === 'Approved').length;
-  const newEnrollees   = enrollments.filter(e => getEffectiveEnrollmentType(e) === 'New Enrollee').length;
-  const continuing     = enrollments.filter(e => getEffectiveEnrollmentType(e) === 'Continuing').length;
-  const shsEnrollees   = enrollments.filter(e => Number(e.grade_level) >= 11).length;
+  /* Stats calculation (exclude Dropped / Transferred Out from active enrollment counts) */
+  const activeSyEnrollments = enrollments.filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status));
+  const totalEnrolled  = activeSyEnrollments.filter(e => e.enrollment_status === 'Enrolled' || e.enrollment_status === 'Approved').length;
+  const newEnrollees   = activeSyEnrollments.filter(e => getEffectiveEnrollmentType(e) === 'New Enrollee').length;
+  const continuing     = activeSyEnrollments.filter(e => getEffectiveEnrollmentType(e) === 'Continuing').length;
+  const shsEnrollees   = activeSyEnrollments.filter(e => Number(e.grade_level) >= 11).length;
 
   /* Filtered Enrollments */
   const filteredEnrollments = enrollments.filter(e => {
@@ -369,9 +376,14 @@ export default function EnrollmentPage() {
     try {
       const { data: gData } = await supabase
         .from('grades')
-        .select('grade_id, quarter_grade')
-        .eq('student_record_id', student.student_record_id);
-      const valid = (gData ?? []).filter(g => g.quarter_grade != null && !Number.isNaN(Number(g.quarter_grade)));
+        .select('grade_id, quarter_grade, school_year_id, school_year, created_at')
+        .eq('student_record_id', student.student_record_id)
+        .order('created_at', { ascending: false });
+      const allValid = (gData ?? []).filter(g => g.quarter_grade != null && !Number.isNaN(Number(g.quarter_grade)));
+      const latestSyKey = allValid[0] ? (allValid[0].school_year_id || allValid[0].school_year || '__all__') : '__all__';
+      const valid = latestSyKey === '__all__'
+        ? allValid
+        : allValid.filter(g => (g.school_year_id || g.school_year || '__all__') === latestSyKey);
       const avg = valid.length > 0
         ? (valid.reduce((sum, g) => sum + Number(g.quarter_grade), 0) / valid.length).toFixed(2)
         : null;
@@ -458,23 +470,39 @@ export default function EnrollmentPage() {
         }
       }
 
-      // Enforce Section max_capacity for active school year
-      if (wizardForm.section_id && activeSchoolYear?.id) {
+      // Enforce Section max_capacity for active school year (union of active S.Y. enrollments + direct student assignments)
+      if (wizardForm.section_id) {
         const targetSec = sections.find(s => String(s.id) === String(wizardForm.section_id));
         const maxCap = Number(targetSec?.max_capacity || 0);
         if (maxCap > 0) {
-          const { data: secEnrs } = await supabase
-            .from('enrollments')
-            .select('student_record_id, enrollment_status')
-            .eq('school_year_id', activeSchoolYear.id)
-            .eq('section_id', wizardForm.section_id);
-          const filled = (secEnrs ?? []).filter(
-            enr => !['Dropped', 'Transferred Out'].includes(enr.enrollment_status) &&
-              String(enr.student_record_id) !== String(targetRecordId || '')
-          ).length;
-          if (filled >= maxCap) {
+          const occupantIds = new Set();
+          const droppedIds = new Set();
+          if (activeSchoolYear?.id) {
+            const { data: secEnrs } = await supabase
+              .from('enrollments')
+              .select('student_record_id, enrollment_status')
+              .eq('school_year_id', activeSchoolYear.id)
+              .eq('section_id', wizardForm.section_id);
+            for (const enr of secEnrs ?? []) {
+              if (String(enr.student_record_id) === String(targetRecordId || '')) continue;
+              if (['Dropped', 'Transferred Out'].includes(enr.enrollment_status)) {
+                droppedIds.add(enr.student_record_id);
+              } else {
+                occupantIds.add(enr.student_record_id);
+              }
+            }
+          }
+          for (const st of students) {
+            if (String(st.student_record_id) === String(targetRecordId || '')) continue;
+            if (droppedIds.has(st.student_record_id)) continue;
+            const inactive = st.is_archived || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out', 'graduated'].includes(String(st.status || 'Active').toLowerCase());
+            if (!inactive && String(st.current_section_id || '') === String(wizardForm.section_id)) {
+              occupantIds.add(st.student_record_id);
+            }
+          }
+          if (occupantIds.size >= maxCap) {
             throw new Error(
-              `Section Full: ${targetSec.section_name} has reached its capacity (${filled}/${maxCap} students). Select another section or increase capacity in Settings.`
+              `Section Full: ${targetSec.section_name} has reached its capacity (${occupantIds.size}/${maxCap} students). Select another section or increase capacity in Settings.`
             );
           }
         }
@@ -682,7 +710,6 @@ export default function EnrollmentPage() {
         last_grade_completed:     isTransferee ? (wizardForm.last_grade_completed?.trim() || null) : null,
         last_school_year:         isTransferee ? (wizardForm.last_school_year?.trim() || null) : null,
         months_elapsed:           elapsedMonths,
-        is_repeater:              isRepeater,
         completion_confirmed:     Boolean(wizardForm.completion_confirmed),
       };
 
@@ -768,11 +795,15 @@ export default function EnrollmentPage() {
           school_year:       syLabel,
         };
 
+        const netNewDue = Math.max(0, (proratedTuition + base.misc) - stacked.discount);
+        const initStatus = netNewDue <= 0 ? 'paid' : 'unpaid';
+
         if (!finCheck.data || finCheck.data.length === 0) {
-          const insFin = await supabase.from('student_finances').insert([{ ...finFull, amount_paid: 0, status: 'unpaid' }]);
+          let insFin = await supabase.from('student_finances').insert([{ ...finFull, amount_paid: 0, status: initStatus }]);
           if (insFin.error && /column|schema cache|42703/i.test(insFin.error.message || '')) {
-            await supabase.from('student_finances').insert([{ ...finCore, amount_paid: 0, status: 'unpaid' }]);
+            insFin = await supabase.from('student_finances').insert([{ ...finCore, amount_paid: 0, status: initStatus }]);
           }
+          if (insFin.error) throw insFin.error;
         } else {
           const exFin = finCheck.data[0];
           const paidAmt = Number(exFin.amount_paid || 0);
@@ -782,12 +813,13 @@ export default function EnrollmentPage() {
           const keyVal = exFin.finance_id || exFin.id;
           let updFin = supabase.from('student_finances').update({ ...finFull, status: updSt });
           updFin = keyVal ? updFin.eq(keyCol, keyVal) : updFin.eq('student_record_id', targetRecordId);
-          const updFinRes = await updFin;
+          let updFinRes = await updFin;
           if (updFinRes.error && /column|schema cache|42703/i.test(updFinRes.error.message || '')) {
             let fbFin = supabase.from('student_finances').update({ ...finCore, status: updSt });
             fbFin = keyVal ? fbFin.eq(keyCol, keyVal) : fbFin.eq('student_record_id', targetRecordId);
-            await fbFin;
+            updFinRes = await fbFin;
           }
+          if (updFinRes.error) throw updFinRes.error;
         }
       }
 
@@ -813,7 +845,7 @@ export default function EnrollmentPage() {
   }
 
   const wizardSections = (() => {
-    const list = sections.filter(sec => Number(sec.grade_level) === Number(wizardForm.grade_level));
+    const list = sections.filter(sec => sec.status === 'Active' && Number(sec.grade_level) === Number(wizardForm.grade_level));
     const seen = new Set();
     return list.filter(sec => {
       const key = cleanSectionName(sec.section_name, sec.grade_level).toLowerCase().trim();
@@ -945,7 +977,7 @@ export default function EnrollmentPage() {
                   `Grade ${e.grade_level}`,
                   str?.strand_code || 'N/A',
                   sec?.section_name || '—',
-                  e.enrollment_type,
+                  getEffectiveEnrollmentType(e),
                   e.enrollment_status,
                   sch?.name || 'Regular',
                   e.date_enrolled || '—',

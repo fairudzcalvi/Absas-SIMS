@@ -58,6 +58,8 @@ export function AuthProvider({ children }) {
           .select('*')
           .eq('school_year_id', activeSy.id)
           .eq('is_active', true)
+          .order('quarter_number', { ascending: true })
+          .limit(1)
           .maybeSingle();
         setActiveQuarter(qData || null);
       } else {
@@ -135,66 +137,78 @@ export function AuthProvider({ children }) {
       return;
     }
 
-    // Case-insensitive match so legacy mixed-case emails in the DB still resolve a role
-    const email = emailPattern(currentSession.user.email);
-
-    // Check admins first
-    const { data: admin } = await supabase
-      .from('admins')
-      .select('*')
-      .ilike('email', email)
-      .limit(1)
-      .maybeSingle();
-
-    if (admin) {
-      setRole('admin');
-      setProfile(admin);
+    if (!currentSession?.user?.email) {
+      setRole('unknown');
+      setProfile(null);
       return;
     }
 
-    // Then check faculty (teachers)
-    const { data: faculty } = await supabase
-      .from('faculty')
-      .select('*')
-      .ilike('email', email)
-      .limit(1)
-      .maybeSingle();
+    try {
+      // Case-insensitive match so legacy mixed-case emails in the DB still resolve a role
+      const email = emailPattern(currentSession.user.email);
 
-    if (faculty) {
-      const empStatus = (faculty.employment_status || 'active').toLowerCase();
-      if (faculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated'].includes(empStatus)) {
-        setRole('inactive');
-        setProfile(null);
+      // Check admins first
+      const { data: admin } = await supabase
+        .from('admins')
+        .select('*')
+        .ilike('email', email)
+        .limit(1)
+        .maybeSingle();
+
+      if (admin) {
+        setRole('admin');
+        setProfile(admin);
         return;
       }
-      setRole('teacher');
-      setProfile(faculty);
-      return;
-    }
 
-    // Then check students
-    const { data: student } = await supabase
-      .from('students')
-      .select('*')
-      .ilike('email', email)
-      .limit(1)
-      .maybeSingle();
+      // Then check faculty (teachers)
+      const { data: faculty } = await supabase
+        .from('faculty')
+        .select('*')
+        .ilike('email', email)
+        .limit(1)
+        .maybeSingle();
 
-    if (student) {
-      const stuStatus = (student.status || 'active').toLowerCase();
-      if (student.is_archived || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'].includes(stuStatus)) {
-        setRole('inactive');
-        setProfile(null);
+      if (faculty) {
+        const empStatus = (faculty.employment_status || 'active').toLowerCase();
+        if (faculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes(empStatus)) {
+          setRole('inactive');
+          setProfile(null);
+          return;
+        }
+        setRole('teacher');
+        setProfile(faculty);
         return;
       }
-      setRole('student');
-      setProfile(student);
-      return;
-    }
 
-    // Logged in but not found in any table
-    setRole('unknown');
-    setProfile(null);
+      // Then check students
+      const { data: student } = await supabase
+        .from('students')
+        .select('*')
+        .ilike('email', email)
+        .limit(1)
+        .maybeSingle();
+
+      if (student) {
+        const stuStatus = (student.status || 'active').toLowerCase();
+        if (student.is_archived || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'].includes(stuStatus)) {
+          setRole('inactive');
+          setProfile(null);
+          return;
+        }
+        setRole('student');
+        setProfile(student);
+        return;
+      }
+
+      // Logged in but not found in any table
+      setRole('unknown');
+      setProfile(null);
+    } catch (err) {
+      console.error('Error resolving account role:', err);
+      setRole('unknown');
+      setProfile(null);
+    }
   }
 
   useEffect(() => {

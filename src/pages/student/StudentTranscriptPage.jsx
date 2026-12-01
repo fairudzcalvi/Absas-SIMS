@@ -188,7 +188,7 @@ export default function StudentTranscriptPage() {
           <div className="card-header">
             <h2 className="card-title"><IcoTranscript /> Academic Transcript</h2>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              {transcript && !financialHold.isOverdue && (
+              {transcript?.generated_date && !financialHold.isOverdue && (
                 <span className="badge badge-success">
                   Generated: {new Date(String(transcript.generated_date).includes('T') ? transcript.generated_date : `${transcript.generated_date}T00:00:00`).toLocaleDateString()}
                 </span>

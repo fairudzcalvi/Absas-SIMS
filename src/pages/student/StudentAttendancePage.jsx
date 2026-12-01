@@ -66,11 +66,19 @@ export default function StudentAttendancePage() {
       }
       const { data } = await q;
       if (ignore) return;
-      const syFiltered = (data ?? []).filter(r =>
-        (!r.school_year_id && !r.school_year) ||
-        (currentSy?.id && r.school_year_id && String(r.school_year_id) === String(currentSy.id)) ||
-        (currentSy?.year_label && r.school_year === currentSy.year_label)
-      );
+      const syFiltered = (data ?? []).filter(r => {
+        if (!currentSy) return true;
+        if (r.school_year_id && currentSy.id) return String(r.school_year_id) === String(currentSy.id);
+        if (r.school_year && currentSy.year_label) return r.school_year === currentSy.year_label;
+        // Legacy fallback when attendance row has no school_year_id/school_year column yet
+        if (!r.school_year_id && !r.school_year) {
+          if (currentSy.start_date && currentSy.end_date && r.date) {
+            return r.date >= currentSy.start_date && r.date <= currentSy.end_date;
+          }
+          return true;
+        }
+        return false;
+      });
       setRecords(syFiltered);
       setLoading(false);
     }

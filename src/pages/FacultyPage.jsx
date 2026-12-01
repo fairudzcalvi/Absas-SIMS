@@ -245,14 +245,16 @@ export default function FacultyPage() {
       if (currentSy?.id) {
         secQuery = secQuery.eq('school_year_id', currentSy.id);
       }
-      const { data: secData } = await secQuery;
+      const { data: secData, error: secErr } = await secQuery;
+      if (secErr) console.error('Error loading sections:', secErr);
       setSections(secData ?? []);
 
       // 3. Fetch Subjects catalog for multi-select dropdown
-      const { data: subData } = await supabase
+      const { data: subData, error: subErr } = await supabase
         .from('subjects')
         .select('subject_id, subject_name, subject_code, grade_level')
         .order('subject_name', { ascending: true });
+      if (subErr) console.error('Error loading subjects:', subErr);
       setAvailableSubjects(subData ?? []);
 
     } catch (err) {
@@ -469,42 +471,53 @@ export default function FacultyPage() {
           res = await executeSave(fallback);
         } else if (res.error.message.includes('faculty_department_check')) {
           const fallback = { ...payload };
-          fallback.department = 'Junior High'; // Fallback to classic allowed department value
+          fallback.department = 'Junior High School';
           res = await executeSave(fallback);
         } else if (res.error.message.includes('faculty_employment_status_check')) {
           const fallback = { ...payload };
-          fallback.employment_status = 'Active'; // Fallback to classic allowed status value
+          fallback.employment_status = willBeArchived ? 'Archived' : 'Active';
           res = await executeSave(fallback);
-        } else if (res.error.message.includes('schema cache') || res.error.message.includes('column')) {
+        } else if (/schema cache|column/i.test(res.error.message)) {
           const fallback = { ...payload };
-          if (res.error.message.includes('coverage_authorized')) {
-            delete fallback.coverage_authorized;
-            if (payload.coverage_authorized && !String(fallback.position || '').toLowerCase().includes('coverage')) {
-              fallback.position = `${fallback.position || 'Subject Teacher'} (Coverage Authorized)`;
+          for (let i = 0; i < 3 && res.error && /schema cache|column/i.test(res.error.message || ''); i++) {
+            const msg = res.error.message || '';
+            if (msg.includes('coverage_authorized')) {
+              delete fallback.coverage_authorized;
+              if (payload.coverage_authorized && !String(fallback.position || '').toLowerCase().includes('coverage')) {
+                fallback.position = `${fallback.position || 'Subject Teacher'} (Coverage Authorized)`;
+              }
+            } else if (msg.includes('is_archived')) {
+              delete fallback.is_archived;
+            } else {
+              delete fallback.coverage_authorized;
+              delete fallback.is_archived;
             }
+            res = await executeSave(fallback);
           }
-          if (res.error.message.includes('is_archived')) delete fallback.is_archived;
-          if (!res.error.message.includes('coverage_authorized') && !res.error.message.includes('is_archived')) {
-            delete fallback.coverage_authorized;
-            delete fallback.is_archived;
-          }
-          res = await executeSave(fallback);
         }
       }
 
       if (res.error) throw res.error;
 
-      // Cascade email change to existing schedules & clear advisory assignments if archived
-      if (editItem?.email && normalizeEmail(editItem.email) !== finalEmail) {
-        await supabase
-          .from('schedules')
-          .update({ teacher: finalEmail })
-          .ilike('teacher', normalizeEmail(editItem.email));
+      // Cascade email & full-name changes to existing schedules & clear advisory assignments if archived
+      const updatedFullName = `${form.first_name.trim()} ${form.last_name.trim()}`.trim();
+      const oldEmail = editItem?.email ? normalizeEmail(editItem.email) : '';
+      const oldFullName = editItem ? `${editItem.first_name || ''} ${editItem.last_name || ''}`.trim() : '';
+      if (editItem && (oldEmail !== finalEmail || oldFullName !== updatedFullName)) {
+        const schedUpdates = { teacher: finalEmail, teacher_name: updatedFullName };
+        if (editItem.faculty_record_id) {
+          await supabase.from('schedules').update(schedUpdates).eq('faculty_id', editItem.faculty_record_id);
+          await supabase.from('schedules').update(schedUpdates).eq('faculty_record_id', editItem.faculty_record_id);
+        }
+        if (oldEmail) {
+          await supabase.from('schedules').update(schedUpdates).ilike('teacher', oldEmail);
+        }
       }
       if (editItem && willBeArchived) {
         let advClear = supabase.from('sections').update({ adviser_id: null }).eq('adviser_id', editItem.faculty_record_id);
         if (currentSy?.id) advClear = advClear.eq('school_year_id', currentSy.id);
-        await advClear;
+        const { error: advErr } = await advClear;
+        if (advErr) throw advErr;
       }
 
       setModalOpen(false);
@@ -550,7 +563,24 @@ export default function FacultyPage() {
   /* Permanent Delete */
   async function handleDelete() {
     if (!deleteTarget) return;
-    await supabase.from('sections').update({ adviser_id: null }).eq('adviser_id', deleteTarget.faculty_record_id);
+    const { error: advErr } = await supabase
+      .from('sections')
+      .update({ adviser_id: null })
+      .eq('adviser_id', deleteTarget.faculty_record_id);
+    if (advErr) {
+      alert(`Failed to unassign advisory section: ${advErr.message}`);
+      return;
+    }
+    await supabase
+      .from('schedules')
+      .update({ faculty_id: null, teacher: null, teacher_name: null })
+      .eq('faculty_id', deleteTarget.faculty_record_id);
+    if (deleteTarget.email) {
+      await supabase
+        .from('schedules')
+        .update({ faculty_id: null, teacher: null, teacher_name: null })
+        .ilike('teacher', normalizeEmail(deleteTarget.email));
+    }
     const { error } = await supabase.from('faculty').delete().eq('faculty_record_id', deleteTarget.faculty_record_id);
     if (error) {
       alert(`Failed to delete faculty record: ${error.message}`);
@@ -773,10 +803,13 @@ export default function FacultyPage() {
                     const isArch = f.is_archived === true || (f.employment_status ?? '').toLowerCase() === 'archived';
                     const isPrincipal = (f.position ?? '').toLowerCase().includes('principal');
                     const isDeptHead = (f.position ?? '').toLowerCase().includes('head');
-                    const isCoverageAuth = (f.position ?? '').toLowerCase().includes('coverage') || (f.position ?? '').toLowerCase().includes('coordinator') || (f.role ?? '').toLowerCase() === 'administrator';
+                    const isCoverageAuth = Boolean(f.coverage_authorized) || (f.position ?? '').toLowerCase().includes('coverage') || (f.position ?? '').toLowerCase().includes('coordinator') || (f.role ?? '').toLowerCase() === 'administrator';
 
-                    // Find assigned section
-                    const advisedSection = sections.find(s => String(s.adviser_id) === String(f.faculty_record_id));
+                    // Find assigned section(s)
+                    const advisedSection = sections.find(s =>
+                      String(s.adviser_id ?? '') === String(f.faculty_record_id) ||
+                      (f.faculty_id && String(s.adviser_id ?? '').toLowerCase() === String(f.faculty_id).toLowerCase())
+                    );
 
                     return (
                       <tr key={f.faculty_record_id} style={{ opacity: isArch ? 0.75 : 1 }}>

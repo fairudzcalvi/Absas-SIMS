@@ -314,8 +314,9 @@ export function getDepEdSubjectWeights(gradeLevel, subjectName = '', policyOverr
   const key = getCanonicalSubjectKey(subjectName);
 
   // Check if an explicitly scoped school policy matches this grade/track
+  let matchedPol = null;
   if (Array.isArray(academicPolicies) && academicPolicies.length > 0) {
-    const matchedPol = academicPolicies.find(p => {
+    matchedPol = academicPolicies.find(p => {
       const pn = (p.policy_name || '').toLowerCase();
       if (gl >= 11) {
         return pn.includes('shs') || pn.includes('senior high') || pn.includes('stem');
@@ -324,16 +325,7 @@ export function getDepEdSubjectWeights(gradeLevel, subjectName = '', policyOverr
         return (pn.includes('jhs') || pn.includes('elementary') || pn.includes('standard')) && !pn.includes('shs') && !pn.includes('stem');
       }
       return false;
-    });
-    // Only use an explicit policy override for subject groups when it matches general JHS default
-    // or SHS specialized STEM/Senior High if no finer DepEd subject group rule differs below.
-    if (matchedPol && !gl && matchedPol.written_work_pct != null) {
-      return {
-        wwWeight: Number(matchedPol.written_work_pct) / 100,
-        ptWeight: Number(matchedPol.performance_task_pct) / 100,
-        qaWeight: Number(matchedPol.quarterly_exam_pct) / 100,
-      };
-    }
+    }) || null;
   }
 
   // Grades 1 - 10 (Elementary & Junior High School) per DepEd Order No. 8, s. 2015
@@ -354,12 +346,19 @@ export function getDepEdSubjectWeights(gradeLevel, subjectName = '', policyOverr
     ) {
       return { wwWeight: 0.20, ptWeight: 0.60, qaWeight: 0.20 };
     }
+    if (matchedPol && matchedPol.written_work_pct != null) {
+      return {
+        wwWeight: Number(matchedPol.written_work_pct) / 100,
+        ptWeight: Number(matchedPol.performance_task_pct) / 100,
+        qaWeight: Number(matchedPol.quarterly_exam_pct) / 100,
+      };
+    }
     return { wwWeight: 0.30, ptWeight: 0.50, qaWeight: 0.20 };
   }
 
   // Grades 11 - 12 (Senior High School) per DepEd Order No. 8, s. 2015
   if (gl >= 11) {
-    if (norm.includes('tvl') || norm.includes('sports') || norm.includes('immersion') === false && norm.includes('arts specialization')) {
+    if (norm.includes('tvl') || norm.includes('sports') || (norm.includes('immersion') === false && norm.includes('arts specialization'))) {
       return { wwWeight: 0.20, ptWeight: 0.60, qaWeight: 0.20 };
     }
     if (
@@ -381,6 +380,13 @@ export function getDepEdSubjectWeights(gradeLevel, subjectName = '', policyOverr
     if (!isCore) {
       // Academic Track Specialized Subjects
       return { wwWeight: 0.25, ptWeight: 0.45, qaWeight: 0.30 };
+    }
+    if (matchedPol && matchedPol.written_work_pct != null) {
+      return {
+        wwWeight: Number(matchedPol.written_work_pct) / 100,
+        ptWeight: Number(matchedPol.performance_task_pct) / 100,
+        qaWeight: Number(matchedPol.quarterly_exam_pct) / 100,
+      };
     }
     // SHS Core Subjects
     return { wwWeight: 0.25, ptWeight: 0.50, qaWeight: 0.25 };

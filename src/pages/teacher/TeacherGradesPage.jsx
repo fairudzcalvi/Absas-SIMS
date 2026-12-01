@@ -617,33 +617,53 @@ export default function TeacherGradesPage() {
         if (delErr) throw delErr;
       }
 
+      let savedRows = [];
       if (rows.length > 0) {
-        // 1. Try upserting with multi-year conflict resolution
-        const { error: err1 } = await supabase.from('grades').upsert(rows, { onConflict: 'student_record_id,subject,quarter,school_year' });
+        // 1. Try upserting with multi-year conflict resolution and return inserted IDs
+        const { data: d1, error: err1 } = await supabase
+          .from('grades')
+          .upsert(rows, { onConflict: 'student_record_id,subject,quarter,school_year' })
+          .select('grade_id, student_record_id');
         if (err1) {
           const isConstraintOrColErr = /42P10|42703|constraint|on conflict|school_year|schema cache/i.test(err1.message || err1.code || '');
           if (isConstraintOrColErr) {
-            const { error: err2 } = await supabase.from('grades').upsert(rows, { onConflict: 'student_record_id,subject,quarter' });
+            const { data: d2, error: err2 } = await supabase
+              .from('grades')
+              .upsert(rows, { onConflict: 'student_record_id,subject,quarter' })
+              .select('grade_id, student_record_id');
             if (err2 && /school_year|42703|schema cache/i.test(err2.message || err2.code || '')) {
               const fallbackRows = rows.map(r => { const rest = { ...r }; delete rest.school_year_id; delete rest.school_year; return rest; });
-              const { error: err3 } = await supabase.from('grades').upsert(fallbackRows, { onConflict: 'student_record_id,subject,quarter' });
+              const { data: d3, error: err3 } = await supabase
+                .from('grades')
+                .upsert(fallbackRows, { onConflict: 'student_record_id,subject,quarter' })
+                .select('grade_id, student_record_id');
               finalError = err3 || null;
+              savedRows = d3 || [];
             } else {
               finalError = err2 || null;
+              savedRows = d2 || [];
             }
           } else {
             finalError = err1;
           }
+        } else {
+          savedRows = d1 || [];
         }
       }
       if (finalError) throw finalError;
 
       if (rows.length > 0 || idsToDelete.length > 0) {
+        const gidByStu = new Map((savedRows || []).map(r => [r.student_record_id, r.grade_id]));
         setGradeMap(prev => {
           const next = { ...prev };
           for (const id of idsToDelete) {
             const entry = Object.entries(next).find(([, v]) => v?.grade_id === id);
             if (entry) next[entry[0]] = { ...next[entry[0]], grade_id: undefined };
+          }
+          for (const [stuId, gid] of gidByStu.entries()) {
+            if (next[stuId] && gid != null) {
+              next[stuId] = { ...next[stuId], grade_id: gid };
+            }
           }
           return next;
         });

@@ -273,7 +273,16 @@ export default function SubjectsPage() {
   /* ── Filtered subjects for current view ── */
   const filteredSubjects = useMemo(() => {
     let list = subjects;
-    if (activeCurrId) list = list.filter(s => s.curriculum_id === activeCurrId);
+    if (activeCurrId) {
+      list = list.filter(s => {
+        if (s.curriculum_id === activeCurrId) return true;
+        if (!s.curriculum_id && activeCurriculum && s.grade_level != null) {
+          const g = Number(s.grade_level);
+          return g >= Number(activeCurriculum.grade_level_start) && g <= Number(activeCurriculum.grade_level_end);
+        }
+        return false;
+      });
+    }
     if (activeGrade !== null) list = list.filter(s => s.grade_level === activeGrade);
     if (search.trim()) {
       const q = search.trim().toLowerCase();
@@ -283,7 +292,7 @@ export default function SubjectsPage() {
       );
     }
     return list;
-  }, [subjects, activeCurrId, activeGrade, search]);
+  }, [subjects, activeCurrId, activeCurriculum, activeGrade, search]);
 
   /* ── Stats ── */
   const totalSubjects  = subjects.length;
@@ -362,15 +371,7 @@ export default function SubjectsPage() {
       return await supabase.from('subjects').insert([obj]);
     };
 
-    let { error } = await runSave({
-      ...corePayload,
-      time_start:   null,
-      time_end:     null,
-      days_of_week: null,
-    });
-    if (error && /column|schema cache|42703/i.test(error.message || '')) {
-      ({ error } = await runSave(corePayload));
-    }
+    const { error } = await runSave(corePayload);
     if (error) { setSubjError(error.message); setSubjSaving(false); return; }
 
     setSubjSaving(false);
@@ -575,7 +576,25 @@ export default function SubjectsPage() {
     }
 
     setBatchSaving(true);
-    const { error } = await supabase.from('subjects').insert(toInsert);
+    let resolvedStrandId = null;
+    if (batchStrand) {
+      const { data: strandMatch } = await supabase
+        .from('shs_strands')
+        .select('id, strand_code')
+        .ilike('strand_code', `${batchStrand}%`)
+        .limit(1)
+        .maybeSingle();
+      resolvedStrandId = strandMatch?.id || null;
+    }
+
+    const insertWithExtras = resolvedStrandId
+      ? toInsert.map(r => (Number(r.grade_level) >= 11 ? { ...r, strand_id: resolvedStrandId } : r))
+      : toInsert;
+
+    let { error } = await supabase.from('subjects').insert(insertWithExtras);
+    if (error && resolvedStrandId && /strand_id|column|schema cache|42703/i.test(error.message || error.code || '')) {
+      ({ error } = await supabase.from('subjects').insert(toInsert));
+    }
 
     if (error) {
       setBatchError(error.message);

@@ -56,8 +56,8 @@ export default function StudentProfilePage() {
     e.preventDefault();
     setPwStatus({ type: '', text: '' });
 
-    if (!newPassword || newPassword.length < 6) {
-      setPwStatus({ type: 'error', text: 'Password must be at least 6 characters long.' });
+    if (!newPassword || newPassword.trim().length < 6 || newPassword !== newPassword.trim()) {
+      setPwStatus({ type: 'error', text: 'Password must be at least 6 non-whitespace characters without leading/trailing spaces.' });
       return;
     }
     if (newPassword !== confirmPassword) {

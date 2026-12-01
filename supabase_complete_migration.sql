@@ -103,11 +103,20 @@ CREATE TABLE IF NOT EXISTS scholarships (
     name VARCHAR(255) NOT NULL, -- "ESC Voucher", "Academic Top 1", "Sibling Discount"
     code VARCHAR(50) UNIQUE NOT NULL,
     discount_type VARCHAR(20) DEFAULT 'percentage' CHECK (discount_type IN ('percentage', 'fixed_amount')),
-    discount_value NUMERIC(10,2) NOT NULL DEFAULT 0.00, -- e.g. 100.00 for 100%, or 5000.00 for fixed
+    discount_value NUMERIC(10,2) NOT NULL DEFAULT 0.00 CHECK (discount_value >= 0), -- e.g. 100.00 for 100%, or 5000.00 for fixed
     description TEXT,
     is_active BOOLEAN DEFAULT TRUE,
+    is_archived BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='scholarships' AND column_name='is_archived') THEN
+        ALTER TABLE public.scholarships ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+    END IF;
+    UPDATE public.scholarships SET is_archived = FALSE WHERE is_archived IS NULL;
+END $$;
 
 -- ==============================================================================
 -- 6. SCHOOL POLICIES & GRADING CONFIGURATION
@@ -115,7 +124,7 @@ CREATE TABLE IF NOT EXISTS scholarships (
 
 CREATE TABLE IF NOT EXISTS school_policies (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    policy_name VARCHAR(255) NOT NULL,
+    policy_name VARCHAR(255) UNIQUE NOT NULL,
     category VARCHAR(100) DEFAULT 'Academic' CHECK (category IN ('Academic', 'Attendance', 'Discipline', 'Financial', 'General')),
     written_work_pct NUMERIC(5,2) DEFAULT 30.00,
     performance_task_pct NUMERIC(5,2) DEFAULT 50.00,
@@ -140,7 +149,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
     grade_level INT NOT NULL CHECK (grade_level BETWEEN 1 AND 12),
     strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL,
     section_id UUID REFERENCES sections(id) ON DELETE SET NULL,
-    enrollment_type VARCHAR(50) DEFAULT 'Continuing' CHECK (enrollment_type IN ('New Enrollee', 'Continuing', 'Transferee', 'Returnee')),
+    enrollment_type VARCHAR(50) DEFAULT 'Continuing' CHECK (enrollment_type IN ('New Enrollee', 'Continuing', 'Transferee', 'Returnee', 'Repeater')),
     enrollment_status VARCHAR(50) DEFAULT 'Enrolled' CHECK (enrollment_status IN ('Pending', 'Approved', 'Enrolled', 'Dropped', 'Transferred Out', 'Graduated')),
     scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL,
     requirements_submitted JSONB DEFAULT '{"psa_birth_cert": false, "form_138": false, "form_137": false, "good_moral": false, "medical_clearance": false}',
@@ -157,92 +166,73 @@ CREATE TABLE IF NOT EXISTS enrollments (
 -- A. Students Table Enhancements
 DO $$ 
 BEGIN
-    -- Add is_archived
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='is_archived') THEN
-        ALTER TABLE students ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+    IF to_regclass('public.students') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='is_archived') THEN
+            ALTER TABLE students ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='current_strand_id') THEN
+            ALTER TABLE students ADD COLUMN current_strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='current_section_id') THEN
+            ALTER TABLE students ADD COLUMN current_section_id UUID REFERENCES sections(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='scholarship_id') THEN
+            ALTER TABLE students ADD COLUMN scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='student_type') THEN
+            ALTER TABLE students ADD COLUMN student_type VARCHAR(50) DEFAULT 'Continuing';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='address') THEN
+            ALTER TABLE students ADD COLUMN address TEXT;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='guardian_relation') THEN
+            ALTER TABLE students ADD COLUMN guardian_relation VARCHAR(100) DEFAULT 'Parent';
+        END IF;
+        ALTER TABLE students DROP CONSTRAINT IF EXISTS students_grade_level_check;
+        ALTER TABLE students ADD CONSTRAINT students_grade_level_check CHECK (grade_level BETWEEN 1 AND 12);
+        ALTER TABLE students DROP CONSTRAINT IF EXISTS students_status_check;
+        ALTER TABLE students ADD CONSTRAINT students_status_check CHECK (status IN ('Active', 'Inactive', 'Graduated', 'Transferred', 'Archived', 'Dropped', 'active', 'inactive', 'graduated', 'transferred', 'archived', 'dropped'));
     END IF;
-
-    -- Add current_strand_id for SHS
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='current_strand_id') THEN
-        ALTER TABLE students ADD COLUMN current_strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL;
-    END IF;
-
-    -- Add current_section_id
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='current_section_id') THEN
-        ALTER TABLE students ADD COLUMN current_section_id UUID REFERENCES sections(id) ON DELETE SET NULL;
-    END IF;
-
-    -- Add scholarship_id
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='scholarship_id') THEN
-        ALTER TABLE students ADD COLUMN scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL;
-    END IF;
-
-    -- Add student_type
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='student_type') THEN
-        ALTER TABLE students ADD COLUMN student_type VARCHAR(50) DEFAULT 'Continuing';
-    END IF;
-
-    -- Add address
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='address') THEN
-        ALTER TABLE students ADD COLUMN address TEXT;
-    END IF;
-
-    -- Add guardian_relation
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='students' AND column_name='guardian_relation') THEN
-        ALTER TABLE students ADD COLUMN guardian_relation VARCHAR(100) DEFAULT 'Parent';
-    END IF;
-
-    -- Update grade_level check constraint to allow Senior High School (Grades 11 & 12)
-    ALTER TABLE students DROP CONSTRAINT IF EXISTS students_grade_level_check;
-    ALTER TABLE students ADD CONSTRAINT students_grade_level_check CHECK (grade_level BETWEEN 1 AND 12);
-
-    -- Update status check constraint to allow full lifecycle statuses
-    ALTER TABLE students DROP CONSTRAINT IF EXISTS students_status_check;
-    ALTER TABLE students ADD CONSTRAINT students_status_check CHECK (status IN ('Active', 'Inactive', 'Graduated', 'Transferred', 'Archived', 'Dropped', 'active', 'inactive', 'graduated', 'transferred', 'archived', 'dropped'));
 END $$;
 
 -- B. Faculty Table Enhancements
 DO $$ 
 BEGIN
-    -- Add position hierarchy (Principal, Department Head, Adviser, Subject Teacher)
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='position') THEN
-        ALTER TABLE faculty ADD COLUMN position VARCHAR(100) DEFAULT 'Subject Teacher';
+    IF to_regclass('public.faculty') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='position') THEN
+            ALTER TABLE faculty ADD COLUMN position VARCHAR(100) DEFAULT 'Subject Teacher';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='is_archived') THEN
+            ALTER TABLE faculty ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='department') THEN
+            ALTER TABLE faculty ADD COLUMN department VARCHAR(100) DEFAULT 'Junior High School';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='coverage_authorized') THEN
+            ALTER TABLE faculty ADD COLUMN coverage_authorized BOOLEAN DEFAULT FALSE;
+        END IF;
+        ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_employment_status_check;
+        ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_status_check;
+        ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_adviser_grade_level_check;
+        ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_department_check;
+        ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_role_check;
+        ALTER TABLE faculty ADD CONSTRAINT faculty_adviser_grade_level_check CHECK (adviser_grade_level IS NULL OR (adviser_grade_level BETWEEN 1 AND 12));
     END IF;
-
-    -- Add is_archived
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='is_archived') THEN
-        ALTER TABLE faculty ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
-    END IF;
-
-    -- Add department
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='department') THEN
-        ALTER TABLE faculty ADD COLUMN department VARCHAR(100) DEFAULT 'Junior High';
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='faculty' AND column_name='coverage_authorized') THEN
-        ALTER TABLE faculty ADD COLUMN coverage_authorized BOOLEAN DEFAULT FALSE;
-    END IF;
-
-    -- Update faculty constraints to allow Senior High School (Grades 11 & 12) and all department structures
-    ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_employment_status_check;
-    ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_status_check;
-    ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_adviser_grade_level_check;
-    ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_department_check;
-    ALTER TABLE faculty DROP CONSTRAINT IF EXISTS faculty_role_check;
-    ALTER TABLE faculty ADD CONSTRAINT faculty_adviser_grade_level_check CHECK (adviser_grade_level IS NULL OR (adviser_grade_level BETWEEN 1 AND 12));
 END $$;
 
 -- C. Curriculums Table (Dynamic - schools can define their own)
 CREATE TABLE IF NOT EXISTS curriculums (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(255) NOT NULL,                      -- e.g. "DepEd K-12 Elementary"
-    code VARCHAR(50) UNIQUE NOT NULL,               -- e.g. "ELEM", "JHS", "SHS"
-    grade_level_start INT NOT NULL DEFAULT 1,       -- Inclusive start grade
-    grade_level_end INT NOT NULL DEFAULT 6,         -- Inclusive end grade
+    name VARCHAR(255) NOT NULL,
+    code VARCHAR(50) UNIQUE NOT NULL,
+    grade_level_start INT NOT NULL DEFAULT 1,
+    grade_level_end INT NOT NULL DEFAULT 6,
     description TEXT,
     sort_order INT DEFAULT 0,
     is_active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT curriculums_grade_range_check CHECK (grade_level_start BETWEEN 1 AND 12 AND grade_level_end BETWEEN 1 AND 12 AND grade_level_start <= grade_level_end)
 );
 
 -- Default DepEd K-12 curriculums
@@ -255,28 +245,30 @@ ON CONFLICT (code) DO NOTHING;
 -- C. Subjects Table Enhancements
 DO $$ 
 BEGIN
-    -- Add curriculum_id FK to curriculums
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='curriculum_id') THEN
-        ALTER TABLE subjects ADD COLUMN curriculum_id UUID REFERENCES curriculums(id) ON DELETE SET NULL;
+    IF to_regclass('public.subjects') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='curriculum_id') THEN
+            ALTER TABLE subjects ADD COLUMN curriculum_id UUID REFERENCES curriculums(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='strand_id') THEN
+            ALTER TABLE subjects ADD COLUMN strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='semester') THEN
+            ALTER TABLE subjects ADD COLUMN semester VARCHAR(50) DEFAULT NULL;
+        END IF;
+        UPDATE public.subjects s
+           SET curriculum_id = c.id
+          FROM public.curriculums c
+         WHERE s.curriculum_id IS NULL
+           AND s.grade_level BETWEEN c.grade_level_start AND c.grade_level_end;
+        ALTER TABLE subjects DROP CONSTRAINT IF EXISTS subjects_grade_level_check;
+        ALTER TABLE subjects ADD CONSTRAINT subjects_grade_level_check CHECK (grade_level BETWEEN 1 AND 12);
     END IF;
-
-    -- Add strand_id for SHS Subjects
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='strand_id') THEN
-        ALTER TABLE subjects ADD COLUMN strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL;
-    END IF;
-
-    -- Add semester (for SHS: 1st Semester, 2nd Semester)
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='subjects' AND column_name='semester') THEN
-        ALTER TABLE subjects ADD COLUMN semester VARCHAR(20) DEFAULT NULL;
-    END IF;
-
-    -- Update grade_level check constraint for subjects
-    ALTER TABLE subjects DROP CONSTRAINT IF EXISTS subjects_grade_level_check;
-    ALTER TABLE subjects ADD CONSTRAINT subjects_grade_level_check CHECK (grade_level BETWEEN 1 AND 12);
 END $$;
 
--- D. Sections Table Enhancements & Deduplication
+-- D. Sections Table Enhancements & Safe Deduplication
 DO $$ 
+DECLARE
+    dup_rec RECORD;
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='sections' AND column_name='strand_id') THEN
         ALTER TABLE sections ADD COLUMN strand_id UUID REFERENCES shs_strands(id) ON DELETE SET NULL;
@@ -296,6 +288,8 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='sections' AND column_name='status') THEN
         ALTER TABLE sections ADD COLUMN status VARCHAR(20) DEFAULT 'Active';
     END IF;
+    ALTER TABLE sections DROP CONSTRAINT IF EXISTS sections_status_check;
+    ALTER TABLE sections ADD CONSTRAINT sections_status_check CHECK (status IN ('Active', 'Inactive', 'Archived'));
 
     -- Clean up duplicate grade level prefixes from existing section records
     UPDATE sections 
@@ -310,12 +304,31 @@ BEGIN
     -- Drop legacy index that restricted sections globally across all school years
     DROP INDEX IF EXISTS idx_sections_grade_name_unique;
 
-    -- Remove duplicate section rows within the same school year keeping the most recent record
-    DELETE FROM sections a USING sections b
-    WHERE a.id < b.id
-      AND a.school_year_id IS NOT DISTINCT FROM b.school_year_id
-      AND a.grade_level = b.grade_level
-      AND LOWER(TRIM(a.section_name)) = LOWER(TRIM(b.section_name));
+    -- Safely re-point child references before deleting duplicate sections (keep most recent row)
+    FOR dup_rec IN
+        SELECT old_sec.id AS old_id, keep_sec.id AS keep_id
+        FROM (
+            SELECT id, school_year_id, grade_level, LOWER(TRIM(section_name)) AS sec_key,
+                   FIRST_VALUE(id) OVER (
+                       PARTITION BY school_year_id, grade_level, LOWER(TRIM(section_name))
+                       ORDER BY created_at DESC NULLS LAST, id DESC
+                   ) AS keeper_id
+            FROM sections
+        ) old_sec
+        JOIN sections keep_sec ON keep_sec.id = old_sec.keeper_id
+        WHERE old_sec.id <> keep_sec.id
+    LOOP
+        IF to_regclass('public.students') IS NOT NULL THEN
+            UPDATE public.students SET current_section_id = dup_rec.keep_id WHERE current_section_id = dup_rec.old_id;
+        END IF;
+        IF to_regclass('public.enrollments') IS NOT NULL THEN
+            UPDATE public.enrollments SET section_id = dup_rec.keep_id WHERE section_id = dup_rec.old_id;
+        END IF;
+        IF to_regclass('public.schedules') IS NOT NULL THEN
+            UPDATE public.schedules SET section_id = dup_rec.keep_id WHERE section_id = dup_rec.old_id;
+        END IF;
+        DELETE FROM public.sections WHERE id = dup_rec.old_id;
+    END LOOP;
 
     -- Create Unique Index so grade level sections cannot be duplicated within the same school year
     IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_sections_sy_grade_name_unique') THEN
@@ -330,130 +343,119 @@ CREATE TABLE IF NOT EXISTS schedules (
     subject VARCHAR(255) NOT NULL,
     teacher VARCHAR(255),
     faculty_id BIGINT,
+    faculty_record_id BIGINT,
     teacher_name VARCHAR(255),
-    day_of_week VARCHAR(50) NOT NULL,
+    day_of_week VARCHAR(100) NOT NULL,
     time_start TIME NOT NULL,
     time_end TIME NOT NULL,
     room VARCHAR(100),
     section_name VARCHAR(100),
     grade_level INT,
     school_year VARCHAR(50) DEFAULT '2025-2026',
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 DO $$ 
 BEGIN
-    -- Ensure teacher column exists
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='teacher') THEN
         ALTER TABLE schedules ADD COLUMN teacher VARCHAR(255);
     END IF;
-
-    -- Ensure faculty_id column exists
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='faculty_id') THEN
         ALTER TABLE schedules ADD COLUMN faculty_id BIGINT;
     END IF;
-
-    -- Ensure teacher_name column exists
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='faculty_record_id') THEN
+        ALTER TABLE schedules ADD COLUMN faculty_record_id BIGINT;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='teacher_name') THEN
         ALTER TABLE schedules ADD COLUMN teacher_name VARCHAR(255);
     END IF;
-
-    -- Add section_id
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='section_id') THEN
         ALTER TABLE schedules ADD COLUMN section_id UUID REFERENCES sections(id) ON DELETE SET NULL;
     END IF;
-
-    -- Add school_year_id
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='school_year_id') THEN
         ALTER TABLE schedules ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
     END IF;
-
-    -- Add quarter_id
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='quarter_id') THEN
         ALTER TABLE schedules ADD COLUMN quarter_id UUID REFERENCES quarters(id) ON DELETE SET NULL;
     END IF;
-END $$;
-
--- F. Grades Table Enhancements (Multi-Year Academic Partitioning)
-DO $$ 
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='grades' AND column_name='school_year_id') THEN
-        ALTER TABLE grades ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE CASCADE;
-    END IF;
-
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='grades' AND column_name='school_year') THEN
-        ALTER TABLE grades ADD COLUMN school_year VARCHAR(50) DEFAULT '2025-2026';
-    END IF;
-
-    -- Create index for high-speed multi-year grade retrieval
-    CREATE INDEX IF NOT EXISTS idx_grades_sy_student ON grades(school_year_id, student_record_id);
-    CREATE INDEX IF NOT EXISTS idx_grades_sy_label ON grades(school_year, student_record_id);
-
-    -- Ensure multi-year unique constraint allows grades per student, subject, quarter, and school year
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint 
-        WHERE conname = 'grades_student_subject_quarter_sy_unique'
-    ) THEN
-        BEGIN
-            ALTER TABLE grades 
-            ADD CONSTRAINT grades_student_subject_quarter_sy_unique 
-            UNIQUE (student_record_id, subject, quarter, school_year);
-        EXCEPTION WHEN duplicate_table OR duplicate_object THEN
-            NULL;
-        END;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='schedules' AND column_name='updated_at') THEN
+        ALTER TABLE schedules ADD COLUMN updated_at TIMESTAMPTZ DEFAULT NOW();
     END IF;
 END $$;
 
--- G. Student Finances Enhancements
+-- F. Attendance & Student Finances & Payments Enhancements (Guarded)
 DO $$ 
 BEGIN
-    -- Add scholarship_id
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='scholarship_id') THEN
-        ALTER TABLE student_finances ADD COLUMN scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL;
+    IF to_regclass('public.attendance') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='attendance' AND column_name='school_year_id') THEN
+            ALTER TABLE public.attendance ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='attendance' AND column_name='school_year') THEN
+            ALTER TABLE public.attendance ADD COLUMN school_year VARCHAR(50);
+        END IF;
     END IF;
 
-    -- Add discount_amount
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='discount_amount') THEN
-        ALTER TABLE student_finances ADD COLUMN discount_amount NUMERIC(10,2) DEFAULT 0.00;
+    IF to_regclass('public.student_finances') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='scholarship_id') THEN
+            ALTER TABLE student_finances ADD COLUMN scholarship_id UUID REFERENCES scholarships(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='discount_amount') THEN
+            ALTER TABLE student_finances ADD COLUMN discount_amount NUMERIC(10,2) DEFAULT 0.00;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='school_year_id') THEN
+            ALTER TABLE student_finances ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
+        END IF;
     END IF;
 
-    -- Add school_year_id
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='student_finances' AND column_name='school_year_id') THEN
-        ALTER TABLE student_finances ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
-    END IF;
-END $$;
-
--- F. Payments Enhancements (Official Receipts)
-DO $$ 
-BEGIN
-    -- Add or_number (Official Receipt Number)
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='or_number') THEN
-        ALTER TABLE payments ADD COLUMN or_number VARCHAR(100);
-    END IF;
-
-    -- Add school_year_id
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='school_year_id') THEN
-        ALTER TABLE payments ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
-    END IF;
-
-    -- Add receipt_url
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='receipt_url') THEN
-        ALTER TABLE payments ADD COLUMN receipt_url TEXT;
+    IF to_regclass('public.payments') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='or_number') THEN
+            ALTER TABLE payments ADD COLUMN or_number VARCHAR(100);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='school_year') THEN
+            ALTER TABLE payments ADD COLUMN school_year VARCHAR(50);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='school_year_id') THEN
+            ALTER TABLE payments ADD COLUMN school_year_id UUID REFERENCES school_years(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='receipt_url') THEN
+            ALTER TABLE payments ADD COLUMN receipt_url TEXT;
+        END IF;
     END IF;
 END $$;
 
 -- ==============================================================================
--- 9. PERFORMANCE INDEXES
+-- 9. PERFORMANCE INDEXES (Guarded)
 -- ==============================================================================
 
-CREATE INDEX IF NOT EXISTS idx_sections_school_year ON sections(school_year_id);
-CREATE INDEX IF NOT EXISTS idx_sections_grade_level ON sections(grade_level);
-CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_record_id);
-CREATE INDEX IF NOT EXISTS idx_enrollments_school_year ON enrollments(school_year_id);
-CREATE INDEX IF NOT EXISTS idx_enrollments_section ON enrollments(section_id);
-CREATE INDEX IF NOT EXISTS idx_students_archived ON students(is_archived);
-CREATE INDEX IF NOT EXISTS idx_faculty_archived ON faculty(is_archived);
-CREATE INDEX IF NOT EXISTS idx_payments_or_number ON payments(or_number);
+DO $$
+BEGIN
+    CREATE INDEX IF NOT EXISTS idx_sections_school_year ON sections(school_year_id);
+    CREATE INDEX IF NOT EXISTS idx_sections_grade_level ON sections(grade_level);
+    CREATE INDEX IF NOT EXISTS idx_sections_adviser ON sections(adviser_id);
+    CREATE INDEX IF NOT EXISTS idx_sections_strand ON sections(strand_id);
+    CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_record_id);
+    CREATE INDEX IF NOT EXISTS idx_enrollments_school_year ON enrollments(school_year_id);
+    CREATE INDEX IF NOT EXISTS idx_enrollments_section ON enrollments(section_id);
+    CREATE INDEX IF NOT EXISTS idx_schedules_sy ON schedules(school_year_id);
+    CREATE INDEX IF NOT EXISTS idx_schedules_section ON schedules(section_id);
+    CREATE INDEX IF NOT EXISTS idx_schedules_faculty ON schedules(faculty_id);
+    IF to_regclass('public.students') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_students_archived ON students(is_archived);
+        CREATE INDEX IF NOT EXISTS idx_students_section ON students(current_section_id);
+    END IF;
+    IF to_regclass('public.faculty') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_faculty_archived ON faculty(is_archived);
+    END IF;
+    IF to_regclass('public.payments') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_payments_or_number ON payments(or_number);
+        CREATE INDEX IF NOT EXISTS idx_payments_student_sy ON payments(student_record_id, school_year_id);
+    END IF;
+    IF to_regclass('public.subjects') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_subjects_curriculum ON subjects(curriculum_id);
+        CREATE INDEX IF NOT EXISTS idx_subjects_strand ON subjects(strand_id);
+    END IF;
+END $$;
 
 -- ==============================================================================
 -- 10. ROW LEVEL SECURITY (RLS) POLICIES
@@ -466,6 +468,8 @@ ALTER TABLE sections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE scholarships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE school_policies ENABLE ROW LEVEL SECURITY;
 ALTER TABLE enrollments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE curriculums ENABLE ROW LEVEL SECURITY;
+ALTER TABLE schedules ENABLE ROW LEVEL SECURITY;
 
 -- Grant table permissions to public, anon, and authenticated
 GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, postgres, service_role;
@@ -480,6 +484,8 @@ GRANT ALL ON sections TO anon, authenticated, postgres, service_role;
 GRANT ALL ON scholarships TO anon, authenticated, postgres, service_role;
 GRANT ALL ON school_policies TO anon, authenticated, postgres, service_role;
 GRANT ALL ON enrollments TO anon, authenticated, postgres, service_role;
+GRANT ALL ON curriculums TO anon, authenticated, postgres, service_role;
+GRANT ALL ON schedules TO anon, authenticated, postgres, service_role;
 
 -- Allow read/write access to public and authenticated users
 DO $$ 
@@ -518,6 +524,14 @@ BEGIN
     DROP POLICY IF EXISTS "Allow all access to enrollments" ON enrollments;
     DROP POLICY IF EXISTS "Allow authenticated full access to enrollments" ON enrollments;
     CREATE POLICY "Allow all access to enrollments" ON enrollments FOR ALL TO public USING (true) WITH CHECK (true);
+
+    -- curriculums
+    DROP POLICY IF EXISTS "Allow all access to curriculums" ON curriculums;
+    CREATE POLICY "Allow all access to curriculums" ON curriculums FOR ALL TO public USING (true) WITH CHECK (true);
+
+    -- schedules
+    DROP POLICY IF EXISTS "Allow all access to schedules" ON schedules;
+    CREATE POLICY "Allow all access to schedules" ON schedules FOR ALL TO public USING (true) WITH CHECK (true);
 END $$;
 
 -- ==============================================================================
@@ -569,12 +583,25 @@ VALUES
     ('Athletic / Sports Scholar', 'SPORTS-GRANT', 'percentage', 75.00, 'Varsity and school representative athletic grant.', TRUE)
 ON CONFLICT (code) DO NOTHING;
 
--- 5. Standard DepEd School Policy & Grading Formula
+-- 5. Standard DepEd School Policy & Grading Formula (deduplicated + unique policy_name)
+DO $$
+BEGIN
+    DELETE FROM public.school_policies p
+    USING (
+        SELECT id, ROW_NUMBER() OVER (PARTITION BY policy_name ORDER BY is_active DESC, created_at ASC, id ASC) AS rn
+        FROM public.school_policies
+    ) dup
+    WHERE p.id = dup.id AND dup.rn > 1;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_school_policies_policy_name_unique
+        ON public.school_policies (policy_name);
+END $$;
+
 INSERT INTO school_policies (policy_name, category, written_work_pct, performance_task_pct, quarterly_exam_pct, passing_grade, attendance_warning_threshold, description, is_active)
 VALUES 
     ('DepEd Standard JHS Grading Policy', 'Academic', 30.00, 50.00, 20.00, 75.00, 10, 'Standard DepEd Order No. 8, s. 2015 weights for Junior High School core subjects.', TRUE),
     ('DepEd SHS STEM Specialization Policy', 'Academic', 25.00, 50.00, 25.00, 75.00, 10, 'Standard grading criteria for Senior High School specialized STEM subjects.', TRUE)
-ON CONFLICT DO NOTHING;
+ON CONFLICT (policy_name) DO NOTHING;
 
 -- 6. Starter Sections for Active School Year (Grade 1 to 12)
 DO $$
@@ -714,6 +741,26 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_grades_sy_student ON public.grades(school_year_id, student_record_id);
     CREATE INDEX IF NOT EXISTS idx_grades_sy_label   ON public.grades(school_year, student_record_id);
 
+    -- Drop any legacy single-year UNIQUE constraint on (student_record_id, subject, quarter)
+    DECLARE
+        con_rec RECORD;
+    BEGIN
+        FOR con_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            WHERE c.conrelid = 'public.grades'::regclass
+              AND c.contype = 'u'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_attribute a
+                  WHERE a.attrelid = c.conrelid
+                    AND a.attnum = ANY(c.conkey)
+                    AND a.attname IN ('school_year', 'school_year_id')
+              )
+        LOOP
+            EXECUTE format('ALTER TABLE public.grades DROP CONSTRAINT IF EXISTS %I', con_rec.conname);
+        END LOOP;
+    END;
+
     -- Multi-year unique key used by upsert onConflict. If existing data already has
     -- duplicates the constraint cannot be created; we warn instead of failing the script.
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'grades_student_subject_quarter_sy_unique') THEN
@@ -732,13 +779,6 @@ BEGIN
     END IF;
 END $$;
 
--- OPTIONAL (not run automatically): if grades still has an OLD unique constraint on
--- only (student_record_id, subject, quarter), it will block saving the same quarter
--- for a second school year. Find it with:
---   SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
---   WHERE conrelid = 'public.grades'::regclass AND contype = 'u';
--- then drop it:  ALTER TABLE grades DROP CONSTRAINT <name>;
-
 DO $$
 BEGIN
     IF to_regclass('public.grades') IS NOT NULL THEN
@@ -749,14 +789,14 @@ BEGIN
     END IF;
 END $$;
 
--- I. Revisions Patch: Discount Stacking, Transferee Proration, Repeater Status, Time-Based Subjects
+-- I. Revisions Patch: Discount Stacking, Transferee Proration, Repeater Status, Multi-Year Integrity
 DO $$
 BEGIN
     IF to_regclass('public.payments') IS NOT NULL THEN
         ALTER TABLE public.payments
             ALTER COLUMN payment_for TYPE VARCHAR(150),
             ALTER COLUMN payment_method TYPE VARCHAR(50),
-            ALTER COLUMN or_number TYPE VARCHAR(50),
+            ALTER COLUMN or_number TYPE VARCHAR(100),
             ALTER COLUMN reference_number TYPE VARCHAR(100);
         ALTER TABLE public.payments
             DROP CONSTRAINT IF EXISTS payments_payment_for_check,
@@ -865,6 +905,79 @@ BEGIN
     IF to_regclass('public.schedules') IS NOT NULL THEN
         ALTER TABLE public.schedules ALTER COLUMN day_of_week TYPE VARCHAR(100);
     END IF;
+
+    IF to_regclass('public.transcripts') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='transcripts' AND column_name='school_year') THEN
+            ALTER TABLE public.transcripts ADD COLUMN school_year VARCHAR(50);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='transcripts' AND column_name='school_year_id') THEN
+            ALTER TABLE public.transcripts ADD COLUMN school_year_id UUID REFERENCES public.school_years(id) ON DELETE SET NULL;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='transcripts' AND column_name='status') THEN
+            ALTER TABLE public.transcripts ADD COLUMN status VARCHAR(50) DEFAULT 'Generated';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='transcripts' AND column_name='remarks') THEN
+            ALTER TABLE public.transcripts ADD COLUMN remarks TEXT;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='transcripts' AND column_name='updated_at') THEN
+            ALTER TABLE public.transcripts ADD COLUMN updated_at TIMESTAMPTZ DEFAULT NOW();
+        END IF;
+        DELETE FROM public.transcripts a USING public.transcripts b
+        WHERE a.student_record_id = b.student_record_id
+          AND COALESCE(a.school_year, '') = COALESCE(b.school_year, '')
+          AND (a.created_at, a.transcript_id) < (b.created_at, b.transcript_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_student_sy_unique
+            ON public.transcripts (student_record_id, COALESCE(school_year, ''));
+    END IF;
+
+    -- Single-active partial unique indexes & enrollment per-S.Y. uniqueness
+    BEGIN
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_school_years_single_active
+            ON public.school_years (is_active) WHERE is_active = TRUE;
+    EXCEPTION WHEN unique_violation THEN
+        RAISE NOTICE 'Skipped idx_school_years_single_active: run supabase_patch_revisions.sql to deduplicate active school_years first.';
+    END;
+    BEGIN
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_quarters_single_active_per_sy
+            ON public.quarters (school_year_id) WHERE is_active = TRUE;
+    EXCEPTION WHEN unique_violation THEN
+        RAISE NOTICE 'Skipped idx_quarters_single_active_per_sy: run supabase_patch_revisions.sql to deduplicate active quarters first.';
+    END;
+    BEGIN
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollments_student_sy_unique
+            ON public.enrollments (student_record_id, school_year_id) WHERE school_year_id IS NOT NULL;
+    EXCEPTION WHEN unique_violation THEN
+        RAISE NOTICE 'Skipped idx_enrollments_student_sy_unique: run supabase_patch_revisions.sql to deduplicate enrollments first.';
+    END;
+END $$;
+
+-- Automated updated_at triggers across core tables
+CREATE OR REPLACE FUNCTION public.set_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE
+    tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'school_years', 'sections', 'school_policies', 'enrollments', 'curriculums',
+        'school_settings', 'grades', 'student_finances', 'faculty', 'students',
+        'schedules', 'subjects', 'transcripts', 'admins'
+    ]
+    LOOP
+        IF to_regclass('public.' || tbl) IS NOT NULL AND EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = tbl AND column_name = 'updated_at'
+        ) THEN
+            EXECUTE format('DROP TRIGGER IF EXISTS trg_%I_updated_at ON public.%I', tbl, tbl);
+            EXECUTE format('CREATE TRIGGER trg_%I_updated_at BEFORE UPDATE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.set_updated_at()', tbl, tbl);
+        END IF;
+    END LOOP;
 END $$;
 
 -- Reload Supabase PostgREST Schema Cache

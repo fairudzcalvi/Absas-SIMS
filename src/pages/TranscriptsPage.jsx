@@ -2,7 +2,8 @@ import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { formatGradeSection } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
-import { evaluateFinancialHold } from '../utils/financeRules';
+import { calculateProratedTuition, evaluateFinancialHold } from '../utils/financeRules';
+import { getCanonicalSubjectKey } from '../utils/curriculum';
 
 /* ── Icons ─────────────────────────────────────────────── */
 function IcoTranscript() {
@@ -149,6 +150,7 @@ export default function TranscriptsPage() {
   const [certStudent, setCertStudent] = useState(null);
   const [grades, setGrades]         = useState([]);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [generatingId, setGeneratingId] = useState(null);
 
   /* fetch students + transcripts + overdue financial hold status */
   const fetchStudents = useCallback(async () => {
@@ -168,7 +170,7 @@ export default function TranscriptsPage() {
     ] = await Promise.all([
       supabase
         .from('students')
-        .select('student_record_id, student_id, first_name, middle_name, last_name, lrn_id, grade_level, section_name, scholarship_id, secondary_scholarship_id, status, is_archived')
+        .select('student_record_id, student_id, first_name, middle_name, last_name, lrn_id, grade_level, section_name, scholarship_id, secondary_scholarship_id, student_type, months_elapsed, status, is_archived')
         .order('last_name'),
       currentSy?.id
         ? supabase.from('enrollments').select('student_record_id, grade_level, section_id, scholarship_id, secondary_scholarship_id, enrollment_status, created_at').eq('school_year_id', currentSy.id).order('created_at', { ascending: false })
@@ -177,7 +179,7 @@ export default function TranscriptsPage() {
         ? supabase.from('sections').select('id, section_name').eq('school_year_id', currentSy.id)
         : Promise.resolve({ data: [] }),
       supabase.from('transcripts').select('transcript_id, student_record_id, general_average, generated_date, school_year').order('created_at', { ascending: false }),
-      supabase.from('student_finances').select('*'),
+      supabase.from('student_finances').select('*').order('finance_id', { ascending: false }),
       supabase.from('scholarships').select('*'),
       fetchFeeMatrix(supabase),
       supabase.from('school_settings').select('*').limit(1).maybeSingle(),
@@ -185,15 +187,24 @@ export default function TranscriptsPage() {
 
     setSchoolSettings(sysSettings || null);
 
-    const activeEnrs = (enrData || []).filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status));
-    const secById = new Map((secData || []).map(sc => [String(sc.id), sc.section_name]));
-    const enrByStu = new Map();
-    for (const e of activeEnrs) {
-      if (!enrByStu.has(e.student_record_id)) enrByStu.set(e.student_record_id, e);
+    const latestByStu = new Map();
+    for (const e of enrData || []) {
+      if (!e.student_record_id || latestByStu.has(e.student_record_id)) continue;
+      latestByStu.set(e.student_record_id, e);
     }
+    const droppedInSyIds = new Set();
+    const enrByStu = new Map();
+    for (const e of latestByStu.values()) {
+      if (['Dropped', 'Transferred Out'].includes(e.enrollment_status)) {
+        droppedInSyIds.add(e.student_record_id);
+      } else {
+        enrByStu.set(e.student_record_id, e);
+      }
+    }
+    const secById = new Map((secData || []).map(sc => [String(sc.id), sc.section_name]));
 
     const excludedStatuses = ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'];
-    let studentRows = (studentData ?? []).map(s => {
+    const allSyStudentRows = (studentData ?? []).map(s => {
       const enr = enrByStu.get(s.student_record_id);
       if (enr) {
         const resolvedSec = enr.section_id ? secById.get(String(enr.section_id)) : null;
@@ -208,27 +219,19 @@ export default function TranscriptsPage() {
       return s;
     }).filter(s => {
       if (isHistoricalYear) {
-        return activeEnrs.length > 0 ? enrByStu.has(s.student_record_id) : false;
+        return enrByStu.has(s.student_record_id);
       }
+      if (droppedInSyIds.has(s.student_record_id)) return false;
       if (s.is_archived) return false;
       return !excludedStatuses.includes((s.status || 'Active').toLowerCase());
     });
 
-    if (gradeFilter === 'completers') {
-      studentRows = studentRows.filter(s => [6, 10].includes(Number(s.grade_level)));
-    } else if (gradeFilter) {
-      studentRows = studentRows.filter(s => Number(s.grade_level) === Number(gradeFilter));
-    }
-    if (search.trim()) {
-      const qLower = search.trim().toLowerCase();
-      studentRows = studentRows.filter(s =>
-        `${s.first_name || ''} ${s.last_name || ''} ${s.lrn_id || ''} ${s.student_id || ''}`.toLowerCase().includes(qLower)
-      );
-    }
-
-    const syTranscripts = (transcriptData ?? []).filter(
-      t => !syLabel || !t.school_year || t.school_year === syLabel
-    );
+    const syTranscripts = (transcriptData ?? []).filter(t => {
+      if (syLabel) {
+        return t.school_year === syLabel || (!t.school_year && !isHistoricalYear);
+      }
+      return true;
+    });
     const tMap = {};
     syTranscripts.forEach(t => {
       if (!tMap[t.student_record_id]) {
@@ -237,27 +240,36 @@ export default function TranscriptsPage() {
     });
     setTranscriptMap(tMap);
 
-    // Evaluate overdue financial holds per student (strictly matched by current S.Y. or unscoped legacy row)
+    // Evaluate overdue financial holds per student (strictly matched by current S.Y.)
     const hMap = {};
     const qNum = (selectedQuarter || activeQuarter)?.quarter_number || 1;
-    studentRows.forEach(s => {
+    allSyStudentRows.forEach(s => {
       const finRow =
         (finData ?? []).find(
           f =>
             f.student_record_id === s.student_record_id &&
             ((currentSy?.id && f.school_year_id === currentSy.id) || (syLabel && f.school_year === syLabel))
         ) ||
-        (finData ?? []).find(
-          f => f.student_record_id === s.student_record_id && !f.school_year_id && !f.school_year
-        ) ||
+        (!isHistoricalYear
+          ? (finData ?? []).find(f => f.student_record_id === s.student_record_id && !f.school_year_id && !f.school_year)
+          : null) ||
         null;
       const priSchId = finRow ? finRow.scholarship_id : s.scholarship_id;
       const secSchId = finRow ? finRow.secondary_scholarship_id : s.secondary_scholarship_id;
       const priSch = (schData ?? []).find(sc => String(sc.id) === String(priSchId)) || null;
       const secSch = (schData ?? []).find(sc => String(sc.id) === String(secSchId)) || null;
+
+      let effectiveFees = getBaseFees(s.grade_level, feesData);
+      let effectiveFinRow = finRow;
+      if (!finRow && s.student_type === 'Transferee' && Number(s.months_elapsed) > 0) {
+        const prorated = calculateProratedTuition(effectiveFees.tuition, s.months_elapsed);
+        effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
+        effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
+      }
+
       hMap[s.student_record_id] = evaluateFinancialHold({
-        financeRow: finRow,
-        baseFees: getBaseFees(s.grade_level, feesData),
+        financeRow: effectiveFinRow,
+        baseFees: effectiveFees,
         primaryScholarship: priSch,
         secondaryScholarship: secSch,
         activeQuarterNumber: qNum,
@@ -266,17 +278,10 @@ export default function TranscriptsPage() {
     });
     setHoldMap(hMap);
 
-    // 3. Apply status filter client-side
-    let rows = studentRows;
-    if (statusFilter === 'complete')   rows = rows.filter(s => !!tMap[s.student_record_id]);
-    if (statusFilter === 'incomplete') rows = rows.filter(s => !tMap[s.student_record_id]);
-
-    setStudents(rows);
-
-    // 4. Stats scoped to the listed S.Y. students so counts are always consistent and non-negative
+    // Compute overall S.Y. KPI totals BEFORE search/grade/status filters
     const nowLocal = new Date();
     const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
-    const syTranscriptsForListed = studentRows.map(s => tMap[s.student_record_id]).filter(Boolean);
+    const syTranscriptsForListed = allSyStudentRows.map(s => tMap[s.student_record_id]).filter(Boolean);
     const todayCount = syTranscriptsForListed.filter(t => (t.generated_date ?? '').startsWith(todayLocal)).length;
     const completeForListed = syTranscriptsForListed.length;
 
@@ -284,8 +289,26 @@ export default function TranscriptsPage() {
       total:      completeForListed,
       today:      todayCount,
       complete:   completeForListed,
-      incomplete: Math.max(0, studentRows.length - completeForListed),
+      incomplete: Math.max(0, allSyStudentRows.length - completeForListed),
     });
+
+    // Apply Grade, Search & Status filters to displayed table rows
+    let rows = allSyStudentRows;
+    if (gradeFilter === 'completers') {
+      rows = rows.filter(s => [6, 10].includes(Number(s.grade_level)));
+    } else if (gradeFilter) {
+      rows = rows.filter(s => Number(s.grade_level) === Number(gradeFilter));
+    }
+    if (search.trim()) {
+      const qLower = search.trim().toLowerCase();
+      rows = rows.filter(s =>
+        `${s.first_name || ''} ${s.last_name || ''} ${s.lrn_id || ''} ${s.student_id || ''}`.toLowerCase().includes(qLower)
+      );
+    }
+    if (statusFilter === 'complete')   rows = rows.filter(s => !!tMap[s.student_record_id]);
+    if (statusFilter === 'incomplete') rows = rows.filter(s => !tMap[s.student_record_id]);
+
+    setStudents(rows);
 
     setLoading(false);
   }, [supabase, gradeFilter, search, statusFilter, currentSy, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear]);
@@ -297,75 +320,94 @@ export default function TranscriptsPage() {
 
   function filterGradesBySelectedSy(rows) {
     if (!currentSy?.id && !currentSy?.year_label) return rows ?? [];
-    return (rows ?? []).filter(g =>
-      (!g.school_year_id && !g.school_year) ||
-      (currentSy?.id && g.school_year_id && String(g.school_year_id) === String(currentSy.id)) ||
-      (currentSy?.year_label && g.school_year === currentSy.year_label)
-    );
+    return (rows ?? []).filter(g => {
+      if (currentSy?.id && g.school_year_id) return String(g.school_year_id) === String(currentSy.id);
+      if (currentSy?.year_label && g.school_year) return g.school_year === currentSy.year_label;
+      return !g.school_year_id && !g.school_year && !isHistoricalYear;
+    });
   }
 
   /* preview grades */
   async function openPreview(student) {
+    setGrades([]);
     setPreview(student);
     setPreviewLoading(true);
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('grades')
       .select('*')
       .eq('student_record_id', student.student_record_id)
       .order('subject');
+    if (error) console.error('Error loading student grades for preview:', error);
     setGrades(filterGradesBySelectedSy(data));
     setPreviewLoading(false);
   }
 
   /* mark as generated — INSERT into transcripts table with real computed average */
   async function markGenerated(studentId) {
+    if (generatingId) return;
     const hold = holdMap[studentId];
     if (hold?.isOverdue) {
       alert(`Financial Hold: Cannot release or print official academic records while an overdue balance of ₱${Number(hold.overdueAmount).toLocaleString()} remains unpaid.`);
       return;
     }
 
-    const { data: gData } = await supabase
-      .from('grades')
-      .select('*')
-      .eq('student_record_id', studentId);
-    const grouped = groupBySubject(filterGradesBySelectedSy(gData)).filter(r => r.final != null);
-    if (grouped.length === 0) {
-      alert('Cannot generate transcript: no graded subjects found for this student in the selected school year.');
-      return;
+    setGeneratingId(studentId);
+    try {
+      const { data: gData, error: gErr } = await supabase
+        .from('grades')
+        .select('*')
+        .eq('student_record_id', studentId);
+      if (gErr) throw gErr;
+
+      const grouped = groupBySubject(filterGradesBySelectedSy(gData)).filter(r => r.final != null);
+      if (grouped.length === 0) {
+        alert('Cannot generate transcript: no graded subjects found for this student in the selected school year.');
+        return;
+      }
+      const avg = Number((grouped.reduce((sum, r) => sum + Number(r.final), 0) / grouped.length).toFixed(2));
+
+      const nowLocal = new Date();
+      const today = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+      const syLabel = currentSy?.year_label || activeSchoolYear?.year_label || '2025-2026';
+
+      // Scope transcript persistence per (student_record_id, school_year) so generating new S.Y. never overwrites past S.Y. records
+      const { data: existingTr } = await supabase
+        .from('transcripts')
+        .select('transcript_id')
+        .eq('student_record_id', studentId)
+        .eq('school_year', syLabel)
+        .limit(1)
+        .maybeSingle();
+
+      const trCorePayload = {
+        student_record_id: studentId,
+        general_average:   avg,
+        generated_date:    today,
+        school_year:       syLabel,
+      };
+      const trFullPayload = currentSy?.id ? { ...trCorePayload, school_year_id: currentSy.id } : trCorePayload;
+
+      let { error: trErr } = existingTr?.transcript_id
+        ? await supabase.from('transcripts').update(trFullPayload).eq('transcript_id', existingTr.transcript_id)
+        : await supabase.from('transcripts').insert([trFullPayload]);
+
+      if (trErr && /school_year_id|column|schema cache|42703/i.test(trErr.message || trErr.code || '')) {
+        ({ error: trErr } = existingTr?.transcript_id
+          ? await supabase.from('transcripts').update(trCorePayload).eq('transcript_id', existingTr.transcript_id)
+          : await supabase.from('transcripts').insert([trCorePayload]));
+      }
+
+      if (trErr) {
+        alert(`Failed to save transcript record: ${trErr.message}`);
+        return;
+      }
+      setPreview(null);
+      fetchStudents();
+    } catch (err) {
+      alert(`Failed to save transcript record: ${err.message}`);
+    } finally {
+      setGeneratingId(null);
     }
-    const avg = Number((grouped.reduce((sum, r) => sum + Number(r.final), 0) / grouped.length).toFixed(2));
-
-    const nowLocal = new Date();
-    const today = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
-    const syLabel = currentSy?.year_label || activeSchoolYear?.year_label || '2026-2027';
-
-    // Scope transcript persistence per (student_record_id, school_year) so generating new S.Y. never overwrites past S.Y. records
-    const { data: existingTr } = await supabase
-      .from('transcripts')
-      .select('transcript_id')
-      .eq('student_record_id', studentId)
-      .eq('school_year', syLabel)
-      .limit(1)
-      .maybeSingle();
-
-    const trPayload = {
-      student_record_id: studentId,
-      general_average:   avg,
-      generated_date:    today,
-      school_year:       syLabel,
-    };
-
-    const { error: trErr } = existingTr?.transcript_id
-      ? await supabase.from('transcripts').update(trPayload).eq('transcript_id', existingTr.transcript_id)
-      : await supabase.from('transcripts').insert([trPayload]);
-
-    if (trErr) {
-      alert(`Failed to save transcript record: ${trErr.message}`);
-      return;
-    }
-    setPreview(null);
-    fetchStudents();
   }
 
   const dateStr = new Date().toLocaleDateString('en-US', {
@@ -392,9 +434,14 @@ export default function TranscriptsPage() {
             boxShadow: '0 2px 6px rgba(139,0,0,0.15)',
           }}>
             <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : activeSchoolYear?.year_label ? `S.Y. ${activeSchoolYear.year_label}` : 'S.Y. 2025-2026'}</span>
-            {activeQuarter && (
+            {!isHistoricalYear && (selectedQuarter || activeQuarter) && (
               <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
-                {activeQuarter.quarter_name}
+                {(selectedQuarter || activeQuarter).quarter_name}
+              </span>
+            )}
+            {isHistoricalYear && (
+              <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
+                Archived
               </span>
             )}
           </div>
@@ -535,10 +582,10 @@ export default function TranscriptsPage() {
                             <button
                               className="btn btn-primary btn-sm"
                               onClick={() => markGenerated(s.student_record_id)}
-                              disabled={Boolean(hold?.isOverdue)}
+                              disabled={Boolean(hold?.isOverdue) || generatingId === s.student_record_id}
                               title={hold?.isOverdue ? 'Withheld due to overdue balance' : 'Mark Transcript Generated'}
                             >
-                              <IcoGenerate /> Generate
+                              <IcoGenerate /> {generatingId === s.student_record_id ? 'Saving...' : 'Generate'}
                             </button>
                             {isCompleter && (
                               <button
@@ -606,7 +653,9 @@ export default function TranscriptsPage() {
                 <div><strong>Grade &amp; Section:</strong> {formatGradeSection(previewStudent.grade_level, previewStudent.section_name)}</div>
                 <div>
                   <strong>General Average:</strong>{' '}
-                  {(() => {
+                  {previewLoading ? (
+                    'Loading...'
+                  ) : (() => {
                     const liveGrouped = groupBySubject(grades).filter(r => r.final != null);
                     if (liveGrouped.length > 0) {
                       return (liveGrouped.reduce((sum, r) => sum + Number(r.final), 0) / liveGrouped.length).toFixed(2);
@@ -668,10 +717,10 @@ export default function TranscriptsPage() {
               </button>
               <button
                 className="btn btn-primary"
-                disabled={Boolean(holdMap[previewStudent.student_record_id]?.isOverdue)}
+                disabled={Boolean(holdMap[previewStudent.student_record_id]?.isOverdue) || previewLoading || generatingId === previewStudent.student_record_id}
                 onClick={() => markGenerated(previewStudent.student_record_id)}
               >
-                <IcoGenerate /> Mark as Generated
+                <IcoGenerate /> {generatingId === previewStudent.student_record_id ? 'Saving...' : 'Mark as Generated'}
               </button>
             </div>
           </div>
@@ -792,23 +841,25 @@ export default function TranscriptsPage() {
 function groupBySubject(grades) {
   const map = {};
   grades.forEach(g => {
-    if (!map[g.subject]) {
-      map[g.subject] = { subject: g.subject, q1: null, q2: null, q3: null, q4: null, final: null };
+    const key = getCanonicalSubjectKey(g.subject) || String(g.subject || '').trim().toLowerCase();
+    if (!key) return;
+    if (!map[key]) {
+      map[key] = { subject: g.subject, q1: null, q2: null, q3: null, q4: null, final: null };
     }
     // quarter values are '1Q','2Q','3Q','4Q' (also handle 'Q1' or null safely)
     const qMatch = String(g.quarter ?? '').match(/[1-4]/);
     if (qMatch) {
       const qKey = `q${qMatch[0]}`;
-      if (qKey in map[g.subject]) {
-        map[g.subject][qKey] = g.quarter_grade;
+      if (qKey in map[key] && (map[key][qKey] == null || g.school_year_id)) {
+        map[key][qKey] = g.quarter_grade;
       }
     }
     // Compute final as average of present numeric quarters (exclude empty strings)
     const vals = ['q1','q2','q3','q4']
-      .map(k => map[g.subject][k])
+      .map(k => map[key][k])
       .filter(v => v != null && String(v).trim() !== '' && !isNaN(Number(v)));
     if (vals.length > 0) {
-      map[g.subject].final = (vals.reduce((a, b) => a + Number(b), 0) / vals.length).toFixed(2);
+      map[key].final = (vals.reduce((a, b) => a + Number(b), 0) / vals.length).toFixed(2);
     }
   });
   return Object.values(map);

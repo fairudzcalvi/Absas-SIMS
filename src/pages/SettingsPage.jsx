@@ -232,8 +232,25 @@ function SchoolProfileTab({ supabase }) {
 
   useEffect(() => {
     async function load() {
-      const { data } = await supabase.from('school_settings').select('*').limit(1).maybeSingle();
-      if (data) setForm(prev => ({ ...prev, ...data }));
+      const { data, error } = await supabase
+        .from('school_settings')
+        .select('school_name, abbreviation, address, contact_number, email, school_year, principal, registrar')
+        .limit(1)
+        .maybeSingle();
+      if (error) {
+        setSaveError(error.message || 'Could not load school profile.');
+      } else if (data) {
+        setForm(prev => ({
+          school_name:    data.school_name    ?? prev.school_name,
+          abbreviation:   data.abbreviation   ?? prev.abbreviation,
+          address:        data.address        ?? prev.address,
+          contact_number: data.contact_number ?? prev.contact_number,
+          email:          data.email          ?? prev.email,
+          school_year:    data.school_year    ?? prev.school_year,
+          principal:      data.principal      ?? prev.principal,
+          registrar:      data.registrar      ?? prev.registrar,
+        }));
+      }
       setLoading(false);
     }
     load();
@@ -243,7 +260,18 @@ function SchoolProfileTab({ supabase }) {
     e.preventDefault();
     setSaveError('');
     setSaved(false);
-    const { error } = await supabase.from('school_settings').upsert([{ id: 1, ...form }]);
+    const cleanProfile = {
+      id:             1,
+      school_name:    form.school_name?.trim() || '',
+      abbreviation:   form.abbreviation?.trim() || '',
+      address:        form.address?.trim() || '',
+      contact_number: form.contact_number?.trim() || '',
+      email:          form.email?.trim() || '',
+      school_year:    form.school_year?.trim() || '2025-2026',
+      principal:      form.principal?.trim() || '',
+      registrar:      form.registrar?.trim() || '',
+    };
+    const { error } = await supabase.from('school_settings').upsert([cleanProfile]);
     if (error) {
       setSaveError(error.message || 'Failed to save school profile settings.');
       return;
@@ -385,6 +413,7 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
   }, [fetchData]);
 
   async function handleSetActiveSY(syId) {
+    const prevActive = years.find(sy => sy.is_active);
     const { error: deactErr } = await supabase.from('school_years').update({ is_active: false }).neq('id', syId);
     if (deactErr) {
       alert(`Failed to update active school year: ${deactErr.message}`);
@@ -392,6 +421,9 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
     }
     const { error: actErr } = await supabase.from('school_years').update({ is_active: true }).eq('id', syId);
     if (actErr) {
+      if (prevActive?.id) {
+        await supabase.from('school_years').update({ is_active: true }).eq('id', prevActive.id);
+      }
       alert(`Failed to activate school year: ${actErr.message}`);
       fetchData();
       return;
@@ -403,17 +435,38 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
   async function handleToggleQuarter(quarterId, isCurrentActive) {
     if (!activeYear) return;
     if (!isCurrentActive) {
-      await supabase.from('quarters').update({ is_active: false }).eq('school_year_id', activeYear.id);
-      await supabase.from('quarters').update({ is_active: true }).eq('id', quarterId);
+      const prevActiveQ = quarters.find(q => q.is_active);
+      const { error: deactErr } = await supabase.from('quarters').update({ is_active: false }).eq('school_year_id', activeYear.id);
+      if (deactErr) {
+        alert(`Failed to update active quarter: ${deactErr.message}`);
+        return;
+      }
+      const { error: actErr } = await supabase.from('quarters').update({ is_active: true }).eq('id', quarterId);
+      if (actErr) {
+        if (prevActiveQ?.id) {
+          await supabase.from('quarters').update({ is_active: true }).eq('id', prevActiveQ.id);
+        }
+        alert(`Failed to activate quarter: ${actErr.message}`);
+        fetchData();
+        return;
+      }
     } else {
-      await supabase.from('quarters').update({ is_active: false }).eq('id', quarterId);
+      const { error } = await supabase.from('quarters').update({ is_active: false }).eq('id', quarterId);
+      if (error) {
+        alert(`Failed to update quarter: ${error.message}`);
+        return;
+      }
     }
     fetchData();
     if (refreshAcademicYear) refreshAcademicYear();
   }
 
   async function handleToggleGrading(quarterId, currentGrading) {
-    await supabase.from('quarters').update({ is_grading_open: !currentGrading }).eq('id', quarterId);
+    const { error } = await supabase.from('quarters').update({ is_grading_open: !currentGrading }).eq('id', quarterId);
+    if (error) {
+      alert(`Failed to toggle grading status: ${error.message}`);
+      return;
+    }
     fetchData();
   }
 
@@ -599,12 +652,30 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         semester_count: targetSem,
         quarter_count: targetQ,
       };
-      const { error: syErr } = await supabase.from('school_years').update(syUpdate).eq('id', activeYear.id);
-      if (syErr && !syErr.message.includes('semester_count')) {
-        throw syErr;
+      let { error: syErr } = await supabase.from('school_years').update(syUpdate).eq('id', activeYear.id);
+      if (syErr && /(semester_count|quarter_count)/i.test(syErr.message || '')) {
+        const fbSy = {};
+        if (!/semester_count/i.test(syErr.message || '')) fbSy.semester_count = targetSem;
+        if (!/quarter_count/i.test(syErr.message || '')) fbSy.quarter_count = targetQ;
+        if (Object.keys(fbSy).length > 0) {
+          ({ error: syErr } = await supabase.from('school_years').update(fbSy).eq('id', activeYear.id));
+        } else {
+          syErr = null;
+        }
+      }
+      if (syErr) throw syErr;
+
+      // 3. Stage kept rows onto temporary negative quarter_number slots first so renumbering never collides with unique_sy_quarter
+      const keptRows = periodsToSave.filter(p => Boolean(p.id));
+      for (let kIdx = 0; kIdx < keptRows.length; kIdx++) {
+        const { error: tmpErr } = await supabase
+          .from('quarters')
+          .update({ quarter_number: -(kIdx + 100) })
+          .eq('id', keptRows[kIdx].id);
+        if (tmpErr) throw tmpErr;
       }
 
-      // 3. Upsert each kept/new period with user's customized name and semester track
+      // 4. Upsert each kept/new period with user's customized name and semester track
       const hadActiveKept = periodsToSave.some(p => p.id && quarters.find(q => q.id === p.id)?.is_active);
       for (let idx = 0; idx < periodsToSave.length; idx++) {
         const p = periodsToSave[idx];
@@ -722,16 +793,18 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         is_grading_open: true,
       };
 
-      const { error } = await supabase.from('quarters').insert([row]);
+      let { error } = await supabase.from('quarters').insert([row]);
       if (error && (error.message.includes('semester_name') || error.code === '42703')) {
         const fallback = { ...row }; delete fallback.semester_name;
-        await supabase.from('quarters').insert([fallback]);
-      } else if (error) {
+        ({ error } = await supabase.from('quarters').insert([fallback]));
+      }
+      if (error) {
         throw error;
       }
 
       // Update school year quarter_count
-      await supabase.from('school_years').update({ quarter_count: quarters.length + 1 }).eq('id', activeYear.id);
+      const { error: qcErr } = await supabase.from('school_years').update({ quarter_count: quarters.length + 1 }).eq('id', activeYear.id);
+      if (qcErr && !/quarter_count|42703/i.test(qcErr.message || qcErr.code || '')) throw qcErr;
 
       setPeriodModal(false);
       setNewPeriodName('');
@@ -754,10 +827,12 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
 
       const remaining = quarters.filter(q => q.id !== qId);
       if (targetQ?.is_active && remaining.length > 0) {
-        await supabase.from('quarters').update({ is_active: true }).eq('id', remaining[0].id);
+        const { error: actErr } = await supabase.from('quarters').update({ is_active: true }).eq('id', remaining[0].id);
+        if (actErr) throw actErr;
       }
       if (activeYear) {
-        await supabase.from('school_years').update({ quarter_count: Math.max(1, remaining.length) }).eq('id', activeYear.id);
+        const { error: qcErr } = await supabase.from('school_years').update({ quarter_count: Math.max(1, remaining.length) }).eq('id', activeYear.id);
+        if (qcErr && !/quarter_count|42703/i.test(qcErr.message || qcErr.code || '')) throw qcErr;
       }
       fetchData();
       if (refreshAcademicYear) refreshAcademicYear();
@@ -1538,7 +1613,7 @@ function SectionsManagerTab({ supabase }) {
         .order('year_label', { ascending: false });
 
       const currentLabel = currentSy.year_label || '';
-      const prevSy = (allSys || []).find(sy => (sy.year_label || '') < currentLabel) || (allSys || [])[0];
+      const prevSy = (allSys || []).find(sy => (sy.year_label || '') < currentLabel);
       if (!prevSy) {
         setCloneMsg('No previous school year found to copy sections from.');
         setCloning(false);
@@ -1681,10 +1756,10 @@ function SectionsManagerTab({ supabase }) {
       : await supabase.from('sections').insert([obj]);
 
     let { error } = await runSave(payload);
-    if (error && /strand_id|42703|column|schema cache/i.test(error.message || error.code || '')) {
+    if (error && /strand_id|school_year_id|42703|column|schema cache/i.test(error.message || error.code || '')) {
       const fallback = { ...payload };
       if (/strand_id/i.test(error.message || '')) delete fallback.strand_id;
-      if (!currentSy?.id && /school_year_id/i.test(error.message || '')) delete fallback.school_year_id;
+      if (/school_year_id/i.test(error.message || '')) delete fallback.school_year_id;
       ({ error } = await runSave(fallback));
     }
 
@@ -1693,23 +1768,45 @@ function SectionsManagerTab({ supabase }) {
       return;
     }
 
-    // Cascade renamed section to students & schedules referencing this section
+    // Cascade renamed/re-graded section to students, enrollments & schedules referencing this section
     if (editSection) {
       const oldCleanName = cleanSectionName(editSection.section_name, editSection.grade_level);
+      const oldGrade = Number(editSection.grade_level);
+      const newGrade = Number(form.grade_level);
       const renamed = oldCleanName.toLowerCase().trim() !== cleanName.toLowerCase().trim() ||
-        Number(editSection.grade_level) !== Number(form.grade_level);
+        oldGrade !== newGrade;
       if (renamed) {
+        const { error: stuErr1 } = await supabase
+          .from('students')
+          .update({ section_name: cleanName, grade_level: newGrade })
+          .eq('current_section_id', editSection.id);
+        if (stuErr1) console.error('Error cascading section rename to students:', stuErr1);
+
+        // Also update active students referencing the old name without current_section_id
         await supabase
           .from('students')
-          .update({ section_name: cleanName, grade_level: Number(form.grade_level) })
-          .eq('current_section_id', editSection.id);
+          .update({ section_name: cleanName, grade_level: newGrade, current_section_id: editSection.id })
+          .is('current_section_id', null)
+          .eq('grade_level', oldGrade)
+          .ilike('section_name', oldCleanName);
+
+        if (oldGrade !== newGrade) {
+          let enrUpd = supabase
+            .from('enrollments')
+            .update({ grade_level: newGrade })
+            .eq('section_id', editSection.id);
+          if (currentSy?.id) enrUpd = enrUpd.eq('school_year_id', currentSy.id);
+          const { error: enrErr } = await enrUpd;
+          if (enrErr) console.error('Error cascading section grade change to enrollments:', enrErr);
+        }
 
         let schUpd = supabase
           .from('schedules')
-          .update({ section_name: cleanName, grade_level: Number(form.grade_level) })
+          .update({ section_name: cleanName, grade_level: newGrade })
           .eq('section_id', editSection.id);
         if (currentSy?.id) schUpd = schUpd.eq('school_year_id', currentSy.id);
-        await schUpd;
+        const { error: schErr } = await schUpd;
+        if (schErr) console.error('Error cascading section rename to schedules:', schErr);
       }
     }
 
@@ -1722,11 +1819,15 @@ function SectionsManagerTab({ supabase }) {
       alert(`Cannot delete sections while viewing archived S.Y. ${currentSy?.year_label}.`);
       return;
     }
-    const [{ data: enrDeps }, { data: stuDeps }, { data: schDeps }] = await Promise.all([
+    const [{ data: enrDeps, error: enrErr }, { data: stuDeps, error: stuErr }, { data: schDeps, error: schErr }] = await Promise.all([
       supabase.from('enrollments').select('id').eq('section_id', id).limit(1),
       supabase.from('students').select('student_record_id').eq('current_section_id', id).limit(1),
       supabase.from('schedules').select('schedule_id').eq('section_id', id).limit(1),
     ]);
+    if (enrErr || stuErr || schErr) {
+      alert(`Could not verify section dependencies: ${(enrErr || stuErr || schErr).message}`);
+      return;
+    }
     if ((enrDeps && enrDeps.length > 0) || (stuDeps && stuDeps.length > 0) || (schDeps && schDeps.length > 0)) {
       alert('Cannot delete this section because students, enrollments, or schedules are still linked to it. Reassign them or mark the section Inactive instead.');
       return;
@@ -2755,7 +2856,12 @@ function AccountAndDataTab({ supabase, session }) {
 
   async function exportTable(table, filename) {
     setExporting(true);
-    const { data } = await supabase.from(table).select('*');
+    const { data, error } = await supabase.from(table).select('*');
+    if (error) {
+      alert(`Export failed for ${table}: ${error.message}`);
+      setExporting(false);
+      return;
+    }
     if (data && data.length > 0) {
       const headers = Object.keys(data[0]);
       const rows    = data.map(r => headers.map(h => `"${(r[h] ?? '').toString().replace(/"/g, '""')}"`).join(','));

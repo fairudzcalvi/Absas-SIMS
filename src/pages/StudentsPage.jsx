@@ -206,72 +206,114 @@ export default function StudentsPage() {
     setDbNotice('');
 
     try {
-      // 1. Fetch Students
-      const { data: stuData, error: stuErr } = await supabase
-        .from('students')
-        .select('*')
-        .order('created_at', { ascending: false });
+      // 1. Fetch Students + Enrollments for selected S.Y.
+      const [stuRes, enrRes, secRes, strRes, schRes] = await Promise.all([
+        supabase.from('students').select('*').order('created_at', { ascending: false }),
+        currentSy?.id
+          ? supabase.from('enrollments').select('id, student_record_id, grade_level, section_id, strand_id, scholarship_id, secondary_scholarship_id, enrollment_type, enrollment_status, created_at').eq('school_year_id', currentSy.id).order('created_at', { ascending: false })
+          : Promise.resolve({ data: [], error: null }),
+        (() => {
+          let secQuery = supabase
+            .from('sections')
+            .select('id, grade_level, section_name, room_number, strand_id, max_capacity, status')
+            .order('section_name', { ascending: true });
+          if (currentSy?.id) secQuery = secQuery.eq('school_year_id', currentSy.id);
+          return secQuery;
+        })(),
+        supabase.from('shs_strands').select('id, strand_code, strand_name').eq('status', 'Active').order('strand_code', { ascending: true }),
+        supabase.from('scholarships').select('id, name, code, discount_type, discount_value, is_active').order('name', { ascending: true }),
+      ]);
 
-      if (stuErr) {
-        setDbNotice(stuErr.message);
+      if (stuRes.error) {
+        setDbNotice(stuRes.error.message);
         setStudents([]);
       } else {
-        setStudents(stuData ?? []);
+        const sySecs = secRes.data ?? [];
+        const secById = new Map(sySecs.map(sc => [String(sc.id), sc]));
+        const latestEnrByStu = new Map();
+        for (const e of enrRes.data ?? []) {
+          if (!e.student_record_id || latestEnrByStu.has(e.student_record_id)) continue;
+          latestEnrByStu.set(e.student_record_id, e);
+        }
+
+        let mappedStudents = stuRes.data ?? [];
+        if (currentSy?.id) {
+          if (isHistoricalYear) {
+            mappedStudents = mappedStudents
+              .filter(s => latestEnrByStu.has(s.student_record_id))
+              .map(s => {
+                const e = latestEnrByStu.get(s.student_record_id);
+                const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
+                return {
+                  ...s,
+                  grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
+                  current_section_id: e.section_id ?? null,
+                  section_name: secObj?.section_name || '',
+                  current_strand_id: e.strand_id ?? s.current_strand_id,
+                  scholarship_id: e.scholarship_id ?? null,
+                  secondary_scholarship_id: e.secondary_scholarship_id ?? null,
+                  student_type: e.enrollment_type || s.student_type,
+                };
+              });
+          } else {
+            mappedStudents = mappedStudents
+              .filter(s => {
+                const e = latestEnrByStu.get(s.student_record_id);
+                return !e || !['Dropped', 'Transferred Out'].includes(e.enrollment_status);
+              })
+              .map(s => {
+                const e = latestEnrByStu.get(s.student_record_id);
+                if (!e) return s;
+                const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
+                return {
+                  ...s,
+                  grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
+                  current_section_id: e.section_id ?? s.current_section_id,
+                  section_name: secObj?.section_name || s.section_name,
+                  current_strand_id: e.strand_id ?? s.current_strand_id,
+                  scholarship_id: e.scholarship_id ?? s.scholarship_id,
+                  secondary_scholarship_id: e.secondary_scholarship_id ?? s.secondary_scholarship_id,
+                };
+              });
+          }
+        }
+        setStudents(mappedStudents);
+        setSections(sySecs);
       }
 
-      // 2. Fetch Sections
-      let secQuery = supabase
-        .from('sections')
-        .select('id, grade_level, section_name, room_number, strand_id, max_capacity, status')
-        .eq('status', 'Active')
-        .order('section_name', { ascending: true });
-      if (currentSy?.id) {
-        secQuery = secQuery.eq('school_year_id', currentSy.id);
-      }
-      const { data: secData } = await secQuery;
-      setSections(secData ?? []);
-
-      // 3. Fetch SHS Strands
-      const { data: strData } = await supabase
-        .from('shs_strands')
-        .select('id, strand_code, strand_name')
-        .eq('status', 'Active')
-        .order('strand_code', { ascending: true });
-      setStrands(strData ?? []);
-
-      // 4. Fetch Scholarships
-      const { data: schData } = await supabase
-        .from('scholarships')
-        .select('id, name, code, discount_type, discount_value')
-        .eq('is_active', true)
-        .order('name', { ascending: true });
-      setScholarships(schData ?? []);
+      setStrands(strRes.data ?? []);
+      setScholarships(schRes.data ?? []);
 
     } catch (err) {
       setDbNotice(err.message);
     } finally {
       setLoading(false);
     }
-  }, [supabase, currentSy]);
+  }, [supabase, currentSy, isHistoricalYear]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
     fetchData();
   }, [fetchData]);
 
-  /* Stats calculation */
-  const totalActive   = students.filter(s => !s.is_archived && (s.status ?? 'Active').toLowerCase() !== 'archived').length;
-  const maleActive    = students.filter(s => !s.is_archived && (s.gender ?? '').toLowerCase() === 'male').length;
-  const femaleActive  = students.filter(s => !s.is_archived && (s.gender ?? '').toLowerCase() === 'female').length;
-  const shsCount      = students.filter(s => !s.is_archived && Number(s.grade_level) >= 11).length;
-  const archivedCount = students.filter(s => s.is_archived || (s.status ?? '').toLowerCase() === 'archived').length;
+  /* Stats & Tabs classification (Graduated/Archived belong to Archived & Graduated, not Active) */
+  const INACTIVE_STATUSES = ['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'];
+  const isArchivedOrGraduated = (s) => Boolean(s.is_archived) || ['archived', 'graduated'].includes((s.status ?? '').toLowerCase());
+  const isActiveStudent = (s) => !s.is_archived && !INACTIVE_STATUSES.includes((s.status ?? 'Active').toLowerCase());
+
+  const activeStudentsList = students.filter(isActiveStudent);
+  const totalActive   = activeStudentsList.length;
+  const maleActive    = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'male').length;
+  const femaleActive  = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'female').length;
+  const shsCount      = activeStudentsList.filter(s => Number(s.grade_level) >= 11).length;
+  const archivedCount = students.filter(isArchivedOrGraduated).length;
 
   /* Filtered students list */
   const filteredStudents = students.filter(s => {
-    const isArchived = s.is_archived === true || (s.status ?? '').toLowerCase() === 'archived';
+    const isArchived = isArchivedOrGraduated(s);
 
     // Status Tab filter
-    if (statusTab === 'active' && isArchived) return false;
+    if (statusTab === 'active' && !isActiveStudent(s)) return false;
     if (statusTab === 'archived' && !isArchived) return false;
 
     // Grade filter
@@ -362,9 +404,14 @@ export default function StudentsPage() {
     try {
       const { data: gData } = await supabase
         .from('grades')
-        .select('grade_id, quarter_grade')
-        .eq('student_record_id', student.student_record_id);
-      const valid = (gData ?? []).filter(g => g.quarter_grade != null && !Number.isNaN(Number(g.quarter_grade)));
+        .select('grade_id, quarter_grade, school_year_id, school_year, created_at')
+        .eq('student_record_id', student.student_record_id)
+        .order('created_at', { ascending: false });
+      const allValid = (gData ?? []).filter(g => g.quarter_grade != null && !Number.isNaN(Number(g.quarter_grade)));
+      const latestSyKey = allValid[0] ? (allValid[0].school_year_id || allValid[0].school_year || '__all__') : '__all__';
+      const valid = latestSyKey === '__all__'
+        ? allValid
+        : allValid.filter(g => (g.school_year_id || g.school_year || '__all__') === latestSyKey);
       const avg = valid.length > 0
         ? (valid.reduce((sum, g) => sum + Number(g.quarter_grade), 0) / valid.length).toFixed(2)
         : null;
@@ -434,21 +481,28 @@ export default function StudentsPage() {
       if (error) throw error;
 
       if (activeSchoolYear?.id) {
-        const enrUpd = await supabase
+        const { data: targetEnrs } = await supabase
           .from('enrollments')
-          .update({
-            grade_level: nextGrade,
-            section_id: secObj ? secObj.id : null,
-            strand_id: nextGrade >= 11 ? (promoteTarget.strand_id || null) : null,
-          })
+          .select('id, enrollment_status, created_at')
           .eq('student_record_id', s.student_record_id)
-          .eq('school_year_id', activeSchoolYear.id);
-        if (enrUpd.error && /strand_id|42703|column/i.test(enrUpd.error.message || '')) {
-          await supabase
+          .eq('school_year_id', activeSchoolYear.id)
+          .order('created_at', { ascending: false });
+        const targetEnr = (targetEnrs ?? []).find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)) || (targetEnrs ?? [])[0];
+        if (targetEnr?.id) {
+          const enrUpd = await supabase
             .from('enrollments')
-            .update({ grade_level: nextGrade, section_id: secObj ? secObj.id : null })
-            .eq('student_record_id', s.student_record_id)
-            .eq('school_year_id', activeSchoolYear.id);
+            .update({
+              grade_level: nextGrade,
+              section_id: secObj ? secObj.id : null,
+              strand_id: nextGrade >= 11 ? (promoteTarget.strand_id || null) : null,
+            })
+            .eq('id', targetEnr.id);
+          if (enrUpd.error && /strand_id|42703|column/i.test(enrUpd.error.message || '')) {
+            await supabase
+              .from('enrollments')
+              .update({ grade_level: nextGrade, section_id: secObj ? secObj.id : null })
+              .eq('id', targetEnr.id);
+          }
         }
       }
       setPromoteTarget(null);
@@ -606,6 +660,26 @@ export default function StudentsPage() {
     }
 
     try {
+      // Enforce section max_capacity when assigning an active student to a section
+      const stuStatusLower = (form.status || 'Active').toLowerCase();
+      const willBeActive = !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes(stuStatusLower);
+      if (willBeActive && form.current_section_id) {
+        const targetSec = sections.find(sec => String(sec.id) === String(form.current_section_id));
+        const maxCap = Number(targetSec?.max_capacity || 0);
+        if (maxCap > 0) {
+          const cleanTargetSec = cleanSectionName(targetSec.section_name, form.grade_level).toLowerCase().trim();
+          const currentFilled = students.filter(st =>
+            isActiveStudent(st) &&
+            String(st.student_record_id) !== String(editStudent?.student_record_id || '') &&
+            Number(st.grade_level) === Number(form.grade_level) &&
+            (String(st.current_section_id || '') === String(targetSec.id) || cleanSectionName(st.section_name, st.grade_level).toLowerCase().trim() === cleanTargetSec)
+          ).length;
+          if (currentFilled >= maxCap) {
+            throw new Error(`Section Full: ${targetSec.section_name} has reached its max capacity (${currentFilled}/${maxCap} students).`);
+          }
+        }
+      }
+
       let res = await executeSave(payload);
 
       // Handle legacy INT last_grade_completed before SQL patch re-run
@@ -632,39 +706,47 @@ export default function StudentsPage() {
 
       if (res.error) throw res.error;
 
-      // Keep student's active-SY enrollment row aligned across placement, grants, and lifecycle status
+      // Keep student's latest active-SY enrollment row aligned across placement, grants, and lifecycle status
       const targetSyId = activeSchoolYear?.id || currentSy?.id;
       if (editStudent && targetSyId) {
-        const stuSt = (form.status || 'Active').toLowerCase();
-        const mappedEnrStatus =
-          stuSt === 'graduated' ? 'Graduated' :
-          (stuSt === 'transferred' || stuSt === 'transferred out') ? 'Transferred Out' :
-          (stuSt === 'archived' || stuSt === 'dropped' || stuSt === 'inactive') ? 'Dropped' : 'Enrolled';
-
-        const enrSyncFull = {
-          section_id: form.current_section_id || null,
-          grade_level: Number(form.grade_level),
-          strand_id: Number(form.grade_level) >= 11 && form.current_strand_id ? form.current_strand_id : null,
-          scholarship_id: form.scholarship_id || null,
-          secondary_scholarship_id: form.secondary_scholarship_id || null,
-          enrollment_status: mappedEnrStatus,
-        };
-        const enrSyncRes = await supabase
+        const { data: targetEnrs } = await supabase
           .from('enrollments')
-          .update(enrSyncFull)
+          .select('id, enrollment_status, created_at')
           .eq('student_record_id', editStudent.student_record_id)
-          .eq('school_year_id', targetSyId);
-        if (enrSyncRes.error && /column|schema cache|42703/i.test(enrSyncRes.error.message || '')) {
-          await supabase
+          .eq('school_year_id', targetSyId)
+          .order('created_at', { ascending: false });
+        const targetEnr = (targetEnrs ?? []).find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)) || (targetEnrs ?? [])[0];
+        if (targetEnr?.id) {
+          const stuSt = (form.status || 'Active').toLowerCase();
+          const mappedEnrStatus =
+            stuSt === 'graduated' ? 'Graduated' :
+            (stuSt === 'transferred' || stuSt === 'transferred out') ? 'Transferred Out' :
+            (stuSt === 'archived' || stuSt === 'dropped' || stuSt === 'inactive') ? 'Dropped' : 'Enrolled';
+
+          const enrSyncFull = {
+            section_id: form.current_section_id || null,
+            grade_level: Number(form.grade_level),
+            strand_id: Number(form.grade_level) >= 11 && form.current_strand_id ? form.current_strand_id : null,
+            scholarship_id: form.scholarship_id || null,
+            secondary_scholarship_id: form.secondary_scholarship_id || null,
+            enrollment_type: form.student_type || 'Continuing',
+            enrollment_status: mappedEnrStatus,
+          };
+          const enrSyncRes = await supabase
             .from('enrollments')
-            .update({
-              section_id: form.current_section_id || null,
-              grade_level: Number(form.grade_level),
-              scholarship_id: form.scholarship_id || null,
-              enrollment_status: mappedEnrStatus,
-            })
-            .eq('student_record_id', editStudent.student_record_id)
-            .eq('school_year_id', targetSyId);
+            .update(enrSyncFull)
+            .eq('id', targetEnr.id);
+          if (enrSyncRes.error && /column|schema cache|42703|check/i.test(enrSyncRes.error.message || '')) {
+            await supabase
+              .from('enrollments')
+              .update({
+                section_id: form.current_section_id || null,
+                grade_level: Number(form.grade_level),
+                scholarship_id: form.scholarship_id || null,
+                enrollment_status: mappedEnrStatus,
+              })
+              .eq('id', targetEnr.id);
+          }
         }
       }
 
@@ -701,11 +783,19 @@ export default function StudentsPage() {
 
       const targetSyId = activeSchoolYear?.id || currentSy?.id;
       if (targetSyId) {
-        await supabase
+        const { data: latestEnrs } = await supabase
           .from('enrollments')
-          .update({ enrollment_status: shouldArchive ? 'Dropped' : 'Enrolled' })
+          .select('id')
           .eq('student_record_id', student.student_record_id)
-          .eq('school_year_id', targetSyId);
+          .eq('school_year_id', targetSyId)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (latestEnrs?.[0]?.id) {
+          await supabase
+            .from('enrollments')
+            .update({ enrollment_status: shouldArchive ? 'Dropped' : 'Enrolled' })
+            .eq('id', latestEnrs[0].id);
+        }
       }
       setArchiveTarget(null);
       fetchData();
@@ -736,7 +826,10 @@ export default function StudentsPage() {
     const headers = ['DepEd LRN', 'Full Name', 'Grade Level', 'Strand', 'Section', 'Gender', 'Scholarship', 'Student Type', 'Status', 'Contact', 'Guardian'];
     const rows = filteredStudents.map(s => {
       const strandCode = strands.find(st => st.id === s.current_strand_id)?.strand_code || '—';
-      const schName = scholarships.find(sc => sc.id === s.scholarship_id)?.name || 'None';
+      const schNames = [
+        scholarships.find(sc => String(sc.id) === String(s.scholarship_id))?.name,
+        scholarships.find(sc => String(sc.id) === String(s.secondary_scholarship_id))?.name,
+      ].filter(Boolean).join(' + ') || 'None';
       return [
         s.lrn_id ?? s.student_id ?? '—',
         `${s.first_name} ${s.middle_name ? s.middle_name + ' ' : ''}${s.last_name}`,
@@ -744,23 +837,23 @@ export default function StudentsPage() {
         strandCode,
         s.section_name ?? '—',
         s.gender ?? '—',
-        schName,
-        s.student_type ?? 'Continuing',
+        schNames,
+        s.is_repeater ? 'Repeater' : (s.student_type ?? 'Continuing'),
         s.status ?? 'Active',
         s.contact_number ?? '—',
         s.guardian_name ?? '—',
       ];
     });
-    const csv = [headers, ...rows].map(r => r.map(v => `"${v ?? ''}"`).join(',')).join('\n');
+    const csv = [headers, ...rows].map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = `students_masterlist_${statusTab}.csv`; a.click();
     URL.revokeObjectURL(url);
   }
 
-  // Filter and deduplicate sections dynamically for the current selected grade level in the modal
+  // Filter and deduplicate active sections dynamically for the current selected grade level in the modal
   const availableSections = (() => {
-    const list = sections.filter(sec => Number(sec.grade_level) === Number(form.grade_level));
+    const list = sections.filter(sec => (sec.status || 'Active') === 'Active' && Number(sec.grade_level) === Number(form.grade_level));
     const seen = new Set();
     return list.filter(sec => {
       const key = cleanSectionName(sec.section_name, sec.grade_level).toLowerCase().trim();
@@ -1430,11 +1523,21 @@ export default function StudentsPage() {
                             onChange={e => setForm(f => ({ ...f, last_grade_completed: e.target.value }))}
                           />
                         </div>
-                        <div className="form-group" style={{ marginBottom: 0 }}>
+                        <div className="form-group">
                           <label>Last School Year</label>
                           <input
                             value={form.last_school_year}
                             onChange={e => setForm(f => ({ ...f, last_school_year: e.target.value }))}
+                          />
+                        </div>
+                        <div className="form-group" style={{ marginBottom: 0 }}>
+                          <label>School Months Elapsed Before Transfer (0–9)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={9}
+                            value={form.months_elapsed}
+                            onChange={e => setForm(f => ({ ...f, months_elapsed: e.target.value }))}
                           />
                         </div>
                       </div>

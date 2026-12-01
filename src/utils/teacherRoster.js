@@ -212,8 +212,9 @@ export async function fetchScopedStudents({
     const [{ data: enrRows }, { data: sySecs }] = await Promise.all([
       supabase
         .from('enrollments')
-        .select('student_record_id, grade_level, section_id, enrollment_status')
-        .eq('school_year_id', currentSy.id),
+        .select('student_record_id, grade_level, section_id, enrollment_status, created_at')
+        .eq('school_year_id', currentSy.id)
+        .order('created_at', { ascending: false }),
       supabase
         .from('sections')
         .select('id, section_name, grade_level')
@@ -221,10 +222,15 @@ export async function fetchScopedStudents({
     ]);
 
     const secById = new Map((sySecs ?? []).map(s => [String(s.id), s]));
-    const activeEnrs = [];
+    const latestByStu = new Map();
 
     for (const e of enrRows ?? []) {
-      if (!e.student_record_id) continue;
+      if (!e.student_record_id || latestByStu.has(e.student_record_id)) continue;
+      latestByStu.set(e.student_record_id, e);
+    }
+
+    const activeEnrs = [];
+    for (const e of latestByStu.values()) {
       if (['Dropped', 'Transferred Out'].includes(e.enrollment_status)) {
         excludedInSyIds.add(e.student_record_id);
       } else {

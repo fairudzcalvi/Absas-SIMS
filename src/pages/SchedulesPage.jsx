@@ -144,7 +144,7 @@ const EMPTY_FORM = {
   time_start:   '',
   time_end:     '',
   room:         '',
-  school_year:  '2026-2027',
+  school_year:  '2025-2026',
 };
 
 function isFacultyInactive(fac) {
@@ -270,16 +270,18 @@ export default function SchedulesPage() {
         if (currentSy?.id) q = q.eq('school_year_id', currentSy.id);
         return q;
       })(),
-      supabase.from('school_years').select('*').eq('is_active', true).maybeSingle(),
+      supabase.from('school_years').select('*').eq('is_active', true).limit(1).maybeSingle(),
     ]);
 
     if (facRes.error) throw facRes.error;
     if (schedRes.error) throw schedRes.error;
+    if (secRes.error) console.error('Error loading sections:', secRes.error);
 
-    const { data: subjs } = await supabase
+    const { data: subjs, error: subjErr } = await supabase
       .from('subjects')
-      .select('subject_id, subject_name, subject_code, grade_level, department, semester')
+      .select('subject_id, subject_name, subject_code, grade_level')
       .order('subject_name', { ascending: true });
+    if (subjErr) console.error('Error loading subjects catalog:', subjErr);
 
     return {
       teachers: facRes.data ?? [],
@@ -522,7 +524,7 @@ export default function SchedulesPage() {
       ...EMPTY_FORM,
       teacherKey: defaultTeacherKey,
       grade_level: gradeFilter || '',
-      school_year: currentSy?.year_label || '2026-2027',
+      school_year: currentSy?.year_label || activeSy?.year_label || '2025-2026',
     });
     setCustomSubjectMode(false);
     setFormError('');
@@ -545,7 +547,7 @@ export default function SchedulesPage() {
       time_start:   toInputTime(item.time_start),
       time_end:     toInputTime(item.time_end),
       room:         item.room ?? '',
-      school_year:  currentSy?.year_label || item.school_year || '2026-2027',
+      school_year:  currentSy?.year_label || item.school_year || activeSy?.year_label || '2025-2026',
     });
     const existsInCatalog = allSubjects.some(
       s => s.subject_name.toLowerCase() === String(item.subject || '').toLowerCase()
@@ -603,7 +605,13 @@ export default function SchedulesPage() {
       cleanSectionName(s.section_name, s.grade_level).toLowerCase().trim() === cleanedSection.toLowerCase().trim() &&
       (!form.grade_level || Number(s.grade_level) === Number(form.grade_level))
     );
-    const secId = selectedSec?.id || null;
+    const sameExistingSec = Boolean(
+      editItem &&
+      cleanedSection &&
+      Number(editItem.grade_level) === Number(form.grade_level) &&
+      cleanSectionName(editItem.section_name, editItem.grade_level).toLowerCase().trim() === cleanedSection.toLowerCase().trim()
+    );
+    const secId = selectedSec?.id ?? (sameExistingSec ? (editItem.section_id || null) : null);
     const syId = currentSy?.id || activeSy?.id || null;
 
     // Fetch fresh schedules for reliable conflict detection across Teacher, Section, and Room
@@ -623,7 +631,7 @@ export default function SchedulesPage() {
     const conflict = (allExisting ?? []).find(s => {
       if (editItem && String(s.schedule_id) === String(editItem.schedule_id)) return false;
 
-      if (!scheduleInSchoolYear(s, currentSy || activeSy, false)) return false;
+      if (!scheduleInSchoolYear(s, currentSy || activeSy, isHistoricalYear)) return false;
 
       const sDays = parseScheduleDays(s.day_of_week);
       const overlapDays = newDays.filter(d => sDays.includes(d));
@@ -673,30 +681,43 @@ export default function SchedulesPage() {
       time_start:   normStart,
       time_end:     normEnd,
       room:         form.room.trim() || null,
-      school_year:  currentSy?.year_label || form.school_year || '2026-2027',
+      school_year:  currentSy?.year_label || form.school_year || activeSy?.year_label || '2025-2026',
     };
 
-    const candidatePayloads = [
-      { ...basePayload, teacher: teacherEmail, teacher_name: teacherName, faculty_id: facRecId, section_id: secId, school_year_id: syId },
-      { ...basePayload, teacher: teacherEmail, faculty_id: facRecId, section_id: secId, school_year_id: syId },
-      { ...basePayload, teacher: teacherEmail, section_id: secId, school_year_id: syId },
-      { ...basePayload, teacher: teacherEmail },
-    ];
+    const payloadToTry = {
+      ...basePayload,
+      teacher: teacherEmail,
+      teacher_name: teacherName,
+      faculty_id: facRecId,
+      faculty_record_id: facRecId,
+      section_id: secId,
+      school_year_id: syId,
+    };
 
+    const optionalCols = ['teacher_name', 'faculty_record_id', 'faculty_id', 'section_id', 'school_year_id'];
     let saveSuccess = false;
     let lastError = null;
 
-    for (const payload of candidatePayloads) {
+    for (let attempt = 0; attempt <= optionalCols.length; attempt++) {
       const { error } = editItem
-        ? await supabase.from('schedules').update(payload).eq('schedule_id', editItem.schedule_id)
-        : await supabase.from('schedules').insert([payload]);
+        ? await supabase.from('schedules').update(payloadToTry).eq('schedule_id', editItem.schedule_id)
+        : await supabase.from('schedules').insert([payloadToTry]);
       if (!error) {
         saveSuccess = true;
         break;
       }
       lastError = error;
-      if (!/column|schema cache|42703/i.test(error.message || error.code || '')) {
+      const errMsg = error.message || error.code || '';
+      if (!/column|schema cache|42703/i.test(errMsg)) {
         break;
+      }
+      const offending = optionalCols.find(col => col in payloadToTry && new RegExp(`['"]?${col}['"]?`, 'i').test(errMsg));
+      if (offending) {
+        delete payloadToTry[offending];
+      } else {
+        const nextRemaining = optionalCols.find(col => col in payloadToTry);
+        if (!nextRemaining) break;
+        delete payloadToTry[nextRemaining];
       }
     }
 
@@ -782,7 +803,7 @@ export default function SchedulesPage() {
             gap: '6px',
             boxShadow: '0 2px 6px rgba(139,0,0,0.15)',
           }}>
-            <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'S.Y. 2026-2027'}</span>
+            <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : `S.Y. ${activeSy?.year_label || '2025-2026'}`}</span>
             {!isHistoricalYear && (selectedQuarter || activeQuarter) && (
               <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
                 {(selectedQuarter || activeQuarter).quarter_name}

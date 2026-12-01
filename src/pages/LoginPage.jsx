@@ -45,7 +45,7 @@ export default function LoginPage() {
           </p>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => { setLoading(false); logout(); }}
             style={{ marginTop: '16px', padding: '10px 20px', borderRadius: '8px', border: 'none', backgroundColor: '#fff', color: CRIMSON, fontWeight: 600, cursor: 'pointer' }}
           >
             Back to Login
@@ -66,7 +66,7 @@ export default function LoginPage() {
           </p>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => { setLoading(false); logout(); }}
             style={{ marginTop: '16px', padding: '10px 20px', borderRadius: '8px', border: 'none', backgroundColor: '#fff', color: CRIMSON, fontWeight: 600, cursor: 'pointer' }}
           >
             Back to Login
@@ -96,6 +96,7 @@ export default function LoginPage() {
         .from('admins')
         .select('email')
         .eq('username', input)
+        .limit(1)
         .maybeSingle();
 
       if (adminRow) {
@@ -106,6 +107,7 @@ export default function LoginPage() {
           .from('faculty')
           .select('email')
           .eq('username', input)
+          .limit(1)
           .maybeSingle();
 
         if (facultyRow) {
@@ -116,6 +118,7 @@ export default function LoginPage() {
             .from('students')
             .select('email')
             .eq('username', input)
+            .limit(1)
             .maybeSingle();
 
           if (studentRow) {
@@ -129,12 +132,18 @@ export default function LoginPage() {
       }
     }
 
+    if (!loginEmail) {
+      setError('This account does not have a registered email address on file. Contact the Registrar or Administrator.');
+      setLoading(false);
+      return;
+    }
+
     const { error: err } = await supabase.auth.signInWithPassword({ email: loginEmail, password });
     if (err) {
       setError(err.message);
       setLoading(false);
     }
-    // On success: onAuthStateChange fires → resolveRole runs → role is set → Navigate above triggers
+    // On success: onAuthStateChange fires -> resolveRole runs -> role is set -> Navigate above triggers
   }
 
   async function handleForgotPassword(e) {
@@ -151,9 +160,9 @@ export default function LoginPage() {
       let targetEmail = input.includes('@') ? normalizeEmail(input) : '';
       if (!targetEmail) {
         const [{ data: adm }, { data: fac }, { data: stu }] = await Promise.all([
-          supabase.from('admins').select('email').eq('username', input).maybeSingle(),
-          supabase.from('faculty').select('email').eq('username', input).maybeSingle(),
-          supabase.from('students').select('email').eq('username', input).maybeSingle(),
+          supabase.from('admins').select('email').eq('username', input).limit(1).maybeSingle(),
+          supabase.from('faculty').select('email').eq('username', input).limit(1).maybeSingle(),
+          supabase.from('students').select('email').eq('username', input).limit(1).maybeSingle(),
         ]);
         const found = adm?.email || fac?.email || stu?.email;
         if (!found) {
