@@ -1,13 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { DEPED_CURRICULUM, SHS_STRAND_SUBJECTS } from '../utils/curriculum';
-import {
-  WEEKDAYS,
-  parseScheduleDays,
-  serializeScheduleDays,
-  formatDaysShort,
-  formatTime12h,
-} from '../utils/scheduleDays';
 
 /* ── Icons ─────────────────────────────────────────────── */
 function IcoBook() {
@@ -143,14 +136,11 @@ function getStandardSubjectCode(name, grade) {
   return grade ? `${prefix}-${grade}` : prefix;
 }
 
-const createEmptyBatchRow = (grade = '', startTime = '08:00', endTime = '09:00', days = 'Monday, Wednesday, Friday') => ({
+const createEmptyBatchRow = (grade = '') => ({
   id: makeRowId(),
   subject_name: '',
   subject_code: '',
   grade_level: grade ? String(grade) : '',
-  days_of_week: days || 'Monday, Wednesday, Friday',
-  time_start: startTime || '08:00',
-  time_end: endTime || '09:00',
   description: '',
   status: 'Active',
 });
@@ -160,29 +150,12 @@ const EMPTY_SUBJECT_FORM = {
   subject_code: '',
   curriculum_id: '',
   grade_level: '',
-  time_start: '08:00',
-  time_end: '09:00',
-  days_of_week: 'Monday, Wednesday, Friday',
+  semester: '',
   description: '',
   status: 'Active',
 };
 
-function formatSubjectScheduleLabel(s) {
-  if (!s) return '—';
-  if (s.time_start && s.time_end) {
-    const daysTag = s.days_of_week ? `${formatDaysShort(s.days_of_week)} ` : '';
-    return `${daysTag}${formatTime12h(s.time_start)} – ${formatTime12h(s.time_end)}`;
-  }
-  return s.semester || '—';
-}
-
-function parseFallbackSchedule(semStr) {
-  const m = String(semStr || '').match(/(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/);
-  if (!m) return { days: 'Monday, Wednesday, Friday', start: '', end: '' };
-  const prefix = semStr.replace(m[0], '').trim();
-  const days = serializeScheduleDays(prefix) || 'Monday, Wednesday, Friday';
-  return { days, start: m[1], end: m[2] };
-}
+const VALID_SEMESTERS = ['1st Semester', '2nd Semester', 'Full Year'];
 
 const EMPTY_CURRICULUM_FORM = {
   name: '',
@@ -325,15 +298,13 @@ export default function SubjectsPage() {
   }
   function openEditSubject(item) {
     setEditSubj(item);
-    const fb = !item.time_start ? parseFallbackSchedule(item.semester) : null;
+    const cleanSemester = VALID_SEMESTERS.includes(item.semester) ? item.semester : '';
     setSubjForm({
       subject_name:  item.subject_name  ?? '',
       subject_code:  item.subject_code  ?? '',
       curriculum_id: item.curriculum_id ?? '',
       grade_level:   item.grade_level   ?? '',
-      time_start:    (item.time_start || fb?.start || '08:00').slice(0, 5),
-      time_end:      (item.time_end   || fb?.end   || '09:00').slice(0, 5),
-      days_of_week:  item.days_of_week  || fb?.days || 'Monday, Wednesday, Friday',
+      semester:      cleanSemester,
       description:   item.description   ?? '',
       status:        item.status        ?? 'Active',
     });
@@ -372,20 +343,6 @@ export default function SubjectsPage() {
       return;
     }
 
-    if (!subjForm.time_start || !subjForm.time_end) {
-      setSubjError('Start time and end time are required when creating a subject.');
-      return;
-    }
-    if (subjForm.time_end <= subjForm.time_start) {
-      setSubjError('End time must be later than start time.');
-      return;
-    }
-    const dayStr = serializeScheduleDays(subjForm.days_of_week);
-    if (!dayStr) {
-      setSubjError('Please select at least one scheduled weekday.');
-      return;
-    }
-
     setSubjSaving(true);
     setSubjError('');
     const corePayload = {
@@ -393,15 +350,9 @@ export default function SubjectsPage() {
       subject_code:  subjForm.subject_code.trim() || null,
       curriculum_id: subjForm.curriculum_id,
       grade_level:   gradeNum,
-      semester:      null,
+      semester:      gradeNum >= 11 ? (subjForm.semester || null) : null,
       description:   subjForm.description.trim() || null,
       status:        subjForm.status,
-    };
-    const extendedPayload = {
-      ...corePayload,
-      time_start:   subjForm.time_start,
-      time_end:     subjForm.time_end,
-      days_of_week: dayStr,
     };
 
     const runSave = async (obj) => {
@@ -411,11 +362,14 @@ export default function SubjectsPage() {
       return await supabase.from('subjects').insert([obj]);
     };
 
-    let { error } = await runSave(extendedPayload);
+    let { error } = await runSave({
+      ...corePayload,
+      time_start:   null,
+      time_end:     null,
+      days_of_week: null,
+    });
     if (error && /column|schema cache|42703/i.test(error.message || '')) {
-      const compactDays = formatDaysShort(dayStr).replace('M-T-W-Th-F', 'M-F');
-      const compactTime = `${compactDays} ${subjForm.time_start}-${subjForm.time_end}`.trim().slice(0, 20);
-      ({ error } = await runSave({ ...corePayload, semester: compactTime }));
+      ({ error } = await runSave(corePayload));
     }
     if (error) { setSubjError(error.message); setSubjSaving(false); return; }
 
@@ -498,26 +452,18 @@ export default function SubjectsPage() {
       return;
     }
 
-    const newRows = combined.map((name, idx) => {
-      const startHour = 7 + (idx % 9);
-      const startStr = `${String(startHour).padStart(2, '0')}:30`;
-      const endStr = `${String(startHour + 1).padStart(2, '0')}:30`;
-      return {
-        id: makeRowId(),
-        subject_name: name,
-        subject_code: getStandardSubjectCode(name, g),
-        grade_level: String(g),
-        days_of_week: 'Monday, Wednesday, Friday',
-        time_start: startStr,
-        time_end: endStr,
-        description: '',
-        status: 'Active',
-      };
-    });
+    const newRows = combined.map((name) => ({
+      id: makeRowId(),
+      subject_name: name,
+      subject_code: getStandardSubjectCode(name, g),
+      grade_level: String(g),
+      description: '',
+      status: 'Active',
+    }));
 
     setBatchRows(newRows);
     setBatchError('');
-    setBatchNotice(`Loaded ${newRows.length} DepEd standard subjects (Time-Based) for Grade ${g}${batchStrand ? ` (${batchStrand})` : ''}.`);
+    setBatchNotice(`Loaded ${newRows.length} DepEd standard subjects for Grade ${g}${batchStrand ? ` (${batchStrand})` : ''}.`);
   }
 
   function handleAddBatchRow() {
@@ -607,29 +553,12 @@ export default function SubjectsPage() {
         continue;
       }
 
-      if (!row.time_start || !row.time_end) {
-        setBatchError(`Subject "${row.subject_name}" requires start and end time.`);
-        return;
-      }
-      if (row.time_end <= row.time_start) {
-        setBatchError(`Subject "${row.subject_name}": End time (${row.time_end}) must be later than start time (${row.time_start}).`);
-        return;
-      }
-      const dayStr = serializeScheduleDays(row.days_of_week);
-      if (!dayStr) {
-        setBatchError(`Subject "${row.subject_name}" requires at least one valid weekday.`);
-        return;
-      }
-
       toInsert.push({
         subject_name:  row.subject_name.trim(),
         subject_code:  row.subject_code.trim() || null,
         curriculum_id: batchCurrId,
         grade_level:   Number(row.grade_level),
         semester:      null,
-        time_start:    row.time_start,
-        time_end:      row.time_end,
-        days_of_week:  dayStr,
         description:   row.description ? row.description.trim() || null : null,
         status:        row.status || 'Active',
       });
@@ -646,17 +575,7 @@ export default function SubjectsPage() {
     }
 
     setBatchSaving(true);
-    let { error } = await supabase.from('subjects').insert(toInsert);
-    if (error && /column|schema cache|42703/i.test(error.message || '')) {
-      const fallbackRows = toInsert.map(({ time_start, time_end, days_of_week, ...rest }) => {
-        const compactDays = formatDaysShort(days_of_week).replace('M-T-W-Th-F', 'M-F');
-        return {
-          ...rest,
-          semester: `${compactDays} ${time_start}-${time_end}`.trim().slice(0, 20),
-        };
-      });
-      ({ error } = await supabase.from('subjects').insert(fallbackRows));
-    }
+    const { error } = await supabase.from('subjects').insert(toInsert);
 
     if (error) {
       setBatchError(error.message);
@@ -1120,7 +1039,6 @@ export default function SubjectsPage() {
                   <th>Subject Name</th>
                   <th>Curriculum</th>
                   <th>Grade Level</th>
-                  <th>Time &amp; Days</th>
                   <th>Description</th>
                   <th>Status</th>
                   <th>Actions</th>
@@ -1128,10 +1046,10 @@ export default function SubjectsPage() {
               </thead>
               <tbody>
                 {loadingSubj ? (
-                  <tr><td colSpan={8} className="empty-message">Loading...</td></tr>
+                  <tr><td colSpan={7} className="empty-message">Loading...</td></tr>
                 ) : filteredSubjects.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="empty-message">
+                    <td colSpan={7} className="empty-message">
                       {activeCurrId ? 'No subjects found for this curriculum.' : 'No subjects found.'}
                       <button className="btn btn-primary" onClick={openAddSubject} style={{ marginLeft: '12px', padding: '5px 12px', fontSize: '12px' }}>
                         <IcoAdd /> Add Subject
@@ -1148,11 +1066,15 @@ export default function SubjectsPage() {
                           ? <span style={{ fontSize: '12px', background: '#e8f4fd', color: '#1565c0', padding: '2px 8px', borderRadius: '12px', fontWeight: '600' }}>{s.curriculums.name}</span>
                           : <span style={{ color: '#aaa', fontSize: '12px' }}>—</span>}
                       </td>
-                      <td>{s.grade_level ? `Grade ${s.grade_level}` : '—'}</td>
-                      <td style={{ whiteSpace: 'nowrap', fontSize: '12px', fontWeight: '600', color: '#8B0000' }}>
-                        {formatSubjectScheduleLabel(s)}
+                      <td>
+                        <span>{s.grade_level ? `Grade ${s.grade_level}` : '—'}</span>
+                        {Number(s.grade_level) >= 11 && VALID_SEMESTERS.includes(s.semester) && (
+                          <span style={{ marginLeft: '6px', background: '#fef7e0', color: '#b06000', borderRadius: '6px', padding: '1px 6px', fontSize: '11px', fontWeight: '600' }}>
+                            {s.semester}
+                          </span>
+                        )}
                       </td>
-                      <td style={{ maxWidth: '200px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.description ?? '—'}</td>
+                      <td style={{ maxWidth: '240px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.description ?? '—'}</td>
                       <td><StatusBadge status={s.status} /></td>
                       <td>
                         <div style={{ display: 'flex', gap: '6px' }}>
@@ -1203,7 +1125,7 @@ export default function SubjectsPage() {
                   <div className="form-grid">
                     <div className="form-group">
                       <label>Curriculum *</label>
-                      <select value={subjForm.curriculum_id} onChange={e => setSubjForm(f => ({ ...f, curriculum_id: e.target.value, grade_level: '' }))}>
+                      <select value={subjForm.curriculum_id} onChange={e => setSubjForm(f => ({ ...f, curriculum_id: e.target.value, grade_level: '', semester: '' }))}>
                         <option value="">Select curriculum</option>
                         {curriculums.filter(c => c.is_active || c.id === subjForm.curriculum_id).map(c => (
                           <option key={c.id} value={c.id}>{c.name} (Gr. {c.grade_level_start}–{c.grade_level_end}){!c.is_active ? ' [Inactive]' : ''}</option>
@@ -1219,104 +1141,17 @@ export default function SubjectsPage() {
                         ))}
                       </select>
                     </div>
-                  </div>
-                </div>
-
-                {/* Time-Based Schedule & Multi-Day Setup (HS & All Levels) */}
-                <div style={{ marginBottom: '20px' }}>
-                  <h4 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: '600', color: '#333', borderBottom: '2px solid #e9ecef', paddingBottom: '8px' }}>
-                    Time-Based Class Schedule (Required)
-                  </h4>
-                  <p style={{ fontSize: '12px', color: '#555', marginBottom: '12px' }}>
-                    All Grade Levels (including Junior &amp; Senior High School) use time-based subject schedules with selectable multi-day meetings.
-                  </p>
-                  <div className="form-grid">
-                    <div className="form-group">
-                      <label>Start Time *</label>
-                      <input
-                        type="time"
-                        value={subjForm.time_start}
-                        onChange={e => setSubjForm(f => ({ ...f, time_start: e.target.value }))}
-                        required
-                      />
-                    </div>
-                    <div className="form-group">
-                      <label>End Time *</label>
-                      <input
-                        type="time"
-                        value={subjForm.time_end}
-                        onChange={e => setSubjForm(f => ({ ...f, time_end: e.target.value }))}
-                        required
-                      />
-                    </div>
-                    <div className="form-group" style={{ gridColumn: '1 / -1' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
-                        <label style={{ margin: 0 }}>Meeting Days (Multi-Day) *</label>
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ fontSize: '11px', padding: '2px 8px' }}
-                            onClick={() => setSubjForm(f => ({ ...f, days_of_week: 'Monday, Wednesday, Friday' }))}
-                          >
-                            M-W-F
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ fontSize: '11px', padding: '2px 8px' }}
-                            onClick={() => setSubjForm(f => ({ ...f, days_of_week: 'Tuesday, Thursday' }))}
-                          >
-                            T-Th
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ fontSize: '11px', padding: '2px 8px' }}
-                            onClick={() => setSubjForm(f => ({ ...f, days_of_week: WEEKDAYS.join(', ') }))}
-                          >
-                            Daily (M-F)
-                          </button>
-                        </div>
+                    {Number(subjForm.grade_level) >= 11 && (
+                      <div className="form-group">
+                        <label>SHS Semester (Optional)</label>
+                        <select value={subjForm.semester} onChange={e => setSubjForm(f => ({ ...f, semester: e.target.value }))}>
+                          <option value="">Full Year / Unspecified</option>
+                          {VALID_SEMESTERS.map(sem => (
+                            <option key={sem} value={sem}>{sem}</option>
+                          ))}
+                        </select>
                       </div>
-                      <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                        {WEEKDAYS.map(day => {
-                          const selectedDays = parseScheduleDays(subjForm.days_of_week);
-                          const checked = selectedDays.includes(day);
-                          return (
-                            <label
-                              key={day}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '6px',
-                                padding: '6px 10px',
-                                borderRadius: '6px',
-                                border: checked ? '1px solid #8B0000' : '1px solid #ddd',
-                                background: checked ? '#fff5f5' : '#f8f9fa',
-                                color: checked ? '#8B0000' : '#444',
-                                fontSize: '12px',
-                                fontWeight: checked ? '600' : '500',
-                                cursor: 'pointer',
-                                margin: 0,
-                              }}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={e => {
-                                  const next = e.target.checked
-                                    ? [...selectedDays, day]
-                                    : selectedDays.filter(d => d !== day);
-                                  setSubjForm(f => ({ ...f, days_of_week: serializeScheduleDays(next) }));
-                                }}
-                              />
-                              {day}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
+                    )}
                   </div>
                 </div>
 
@@ -1516,18 +1351,15 @@ export default function SubjectsPage() {
                         <th style={{ width: '40px', textAlign: 'center' }}>#</th>
                         <th style={{ minWidth: '220px' }}>Subject Name *</th>
                         <th style={{ minWidth: '120px' }}>Subject Code</th>
-                        <th style={{ minWidth: '100px' }}>Grade Level</th>
-                        <th style={{ minWidth: '120px' }}>Days</th>
-                        <th style={{ minWidth: '105px' }}>Start Time *</th>
-                        <th style={{ minWidth: '105px' }}>End Time *</th>
-                        <th style={{ minWidth: '140px' }}>Description</th>
+                        <th style={{ minWidth: '110px' }}>Grade Level</th>
+                        <th style={{ minWidth: '180px' }}>Description</th>
                         <th style={{ width: '45px', textAlign: 'center' }}></th>
                       </tr>
                     </thead>
                     <tbody>
                       {batchRows.length === 0 ? (
                         <tr>
-                          <td colSpan={8} className="empty-message" style={{ padding: '24px' }}>
+                          <td colSpan={6} className="empty-message" style={{ padding: '24px' }}>
                             No rows in batch. Click "Add Row" or "Load DepEd Standards".
                           </td>
                         </tr>
@@ -1588,40 +1420,6 @@ export default function SubjectsPage() {
                                     <option key={g} value={g}>Grade {g}</option>
                                   ))}
                                 </select>
-                              </td>
-                              <td>
-                                <select
-                                  value={row.days_of_week || 'Monday, Wednesday, Friday'}
-                                  onChange={e => handleUpdateBatchRow(row.id, 'days_of_week', e.target.value)}
-                                  style={{ width: '100%', padding: '6px 8px', fontSize: '12px', borderRadius: '4px', border: '1px solid #ced4da' }}
-                                >
-                                  <option value="Monday, Wednesday, Friday">M-W-F</option>
-                                  <option value="Tuesday, Thursday">T-Th</option>
-                                  <option value="Monday, Tuesday, Wednesday, Thursday, Friday">M-F Daily</option>
-                                  <option value="Monday">Mon</option>
-                                  <option value="Tuesday">Tue</option>
-                                  <option value="Wednesday">Wed</option>
-                                  <option value="Thursday">Thu</option>
-                                  <option value="Friday">Fri</option>
-                                </select>
-                              </td>
-                              <td>
-                                <input
-                                  type="time"
-                                  value={row.time_start || '08:00'}
-                                  onChange={e => handleUpdateBatchRow(row.id, 'time_start', e.target.value)}
-                                  style={{ width: '100%', padding: '5px 6px', fontSize: '12px', borderRadius: '4px', border: '1px solid #ced4da' }}
-                                  required
-                                />
-                              </td>
-                              <td>
-                                <input
-                                  type="time"
-                                  value={row.time_end || '09:00'}
-                                  onChange={e => handleUpdateBatchRow(row.id, 'time_end', e.target.value)}
-                                  style={{ width: '100%', padding: '5px 6px', fontSize: '12px', borderRadius: '4px', border: '1px solid #ced4da' }}
-                                  required
-                                />
                               </td>
                               <td>
                                 <input

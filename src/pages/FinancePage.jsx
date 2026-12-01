@@ -739,6 +739,18 @@ export default function FinancePage() {
     }
   }
 
+  /* Shared payments insert helper (payments stores school_year_id UUID, not school_year text) */
+  async function insertPaymentRecord(fields) {
+    const { school_year_id, ...coreFields } = fields;
+    const primaryPayload = school_year_id ? fields : coreFields;
+    let res = await supabase.from('payments').insert([primaryPayload]).select().single();
+    if (res.error && /column|schema cache|42703/i.test(res.error.message || '')) {
+      res = await supabase.from('payments').insert([coreFields]).select().single();
+    }
+    if (res.error) throw res.error;
+    return res.data;
+  }
+
   /* Submit Other School Fee Payment */
   async function handleSaveOtherFees(e) {
     e.preventDefault();
@@ -758,27 +770,19 @@ export default function FinancePage() {
       const itemDesc = `${otherFeesForm.fee_name} (${otherFeesForm.quantity}x @ ₱${Number(otherFeesForm.unit_price).toLocaleString()})`;
 
       const syId = effectiveSy?.id || activeSchoolYear?.id || null;
-      const syLabel = effectiveSy?.year_label || activeSchoolYear?.year_label || '2026-2027';
 
       // Insert into payments transaction log
-      const { data: createdPayment, error: payErr } = await supabase
-        .from('payments')
-        .insert([{
-          student_record_id: studentId,
-          amount:            amount,
-          payment_date:      otherFeesForm.payment_date,
-          payment_method:    otherFeesForm.payment_method,
-          payment_for:       itemDesc,
-          or_number:         otherFeesForm.or_number,
-          reference_number:  otherFeesForm.reference_number || null,
-          remarks:           otherFeesForm.remarks?.trim() ? `${otherFeesForm.remarks.trim()} [other_fee]` : '[other_fee]',
-          school_year_id:    syId,
-          school_year:       syLabel,
-        }])
-        .select()
-        .single();
-
-      if (payErr) throw payErr;
+      const createdPayment = await insertPaymentRecord({
+        student_record_id: studentId,
+        amount:            amount,
+        payment_date:      otherFeesForm.payment_date,
+        payment_method:    otherFeesForm.payment_method,
+        payment_for:       itemDesc,
+        or_number:         otherFeesForm.or_number,
+        reference_number:  otherFeesForm.reference_number || null,
+        remarks:           otherFeesForm.remarks?.trim() ? `${otherFeesForm.remarks.trim()} [other_fee]` : '[other_fee]',
+        school_year_id:    syId,
+      });
 
       setOtherFeesModalOpen(false);
       await fetchData();
@@ -856,24 +860,17 @@ export default function FinancePage() {
 
       // 1. Insert into payments transaction log FIRST so a DB validation error
       //    never leaves student_finances credited without a matching receipt.
-      const { data: createdPayment, error: payErr } = await supabase
-        .from('payments')
-        .insert([{
-          student_record_id: studentId,
-          amount:            paymentAmount,
-          payment_date:      payForm.payment_date,
-          payment_method:    payForm.payment_method,
-          payment_for:       payForm.payment_for,
-          or_number:         payForm.or_number,
-          reference_number:  payForm.reference_number || null,
-          remarks:           payForm.remarks || null,
-          school_year_id:    syId,
-          school_year:       syLabel,
-        }])
-        .select()
-        .single();
-
-      if (payErr) throw payErr;
+      const createdPayment = await insertPaymentRecord({
+        student_record_id: studentId,
+        amount:            paymentAmount,
+        payment_date:      payForm.payment_date,
+        payment_method:    payForm.payment_method,
+        payment_for:       payForm.payment_for,
+        or_number:         payForm.or_number,
+        reference_number:  payForm.reference_number || null,
+        remarks:           payForm.remarks || null,
+        school_year_id:    syId,
+      });
 
       // 2. Update or insert into student_finances after payment is recorded
       if (liveFin) {
@@ -1069,11 +1066,15 @@ export default function FinancePage() {
 
   function filterPaymentsBySelectedSy(list) {
     if (!effectiveSy?.id && !effectiveSy?.year_label) return list ?? [];
-    return (list ?? []).filter(p =>
-      (!p.school_year_id && !p.school_year) ||
-      (effectiveSy?.id && p.school_year_id && String(p.school_year_id) === String(effectiveSy.id)) ||
-      (effectiveSy?.year_label && p.school_year === effectiveSy.year_label)
-    );
+    return (list ?? []).filter(p => {
+      if (effectiveSy?.id && p.school_year_id) {
+        return String(p.school_year_id) === String(effectiveSy.id);
+      }
+      if (effectiveSy?.year_label && p.school_year) {
+        return p.school_year === effectiveSy.year_label;
+      }
+      return !isHistoricalYear;
+    });
   }
 
   /* Open Payment History */

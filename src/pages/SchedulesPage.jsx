@@ -276,16 +276,10 @@ export default function SchedulesPage() {
     if (facRes.error) throw facRes.error;
     if (schedRes.error) throw schedRes.error;
 
-    let { data: subjs, error: subjErr } = await supabase
+    const { data: subjs } = await supabase
       .from('subjects')
-      .select('subject_id, subject_name, subject_code, grade_level, department, time_start, time_end, days_of_week, semester')
+      .select('subject_id, subject_name, subject_code, grade_level, department, semester')
       .order('subject_name', { ascending: true });
-    if (subjErr) {
-      ({ data: subjs } = await supabase
-        .from('subjects')
-        .select('subject_id, subject_name, subject_code, grade_level, department, semester')
-        .order('subject_name', { ascending: true }));
-    }
 
     return {
       teachers: facRes.data ?? [],
@@ -1415,21 +1409,9 @@ export default function SchedulesPage() {
                             setCustomSubjectMode(true);
                             setForm(f => ({ ...f, subject: '' }));
                           } else {
-                            const matchedSubj = allSubjects.find(
-                              s => s.subject_name === val && (!form.grade_level || !s.grade_level || Number(s.grade_level) === Number(form.grade_level))
-                            ) || allSubjects.find(s => s.subject_name === val);
-                            const fbMatch = matchedSubj && !matchedSubj.time_start && matchedSubj.semester
-                              ? String(matchedSubj.semester).match(/(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/)
-                              : null;
-                            const autoStart = matchedSubj?.time_start ? toInputTime(matchedSubj.time_start) : (fbMatch ? fbMatch[1] : '');
-                            const autoEnd = matchedSubj?.time_end ? toInputTime(matchedSubj.time_end) : (fbMatch ? fbMatch[2] : '');
-                            const autoDays = matchedSubj?.days_of_week ? serializeScheduleDays(matchedSubj.days_of_week) : '';
                             setForm(f => ({
                               ...f,
                               subject: val,
-                              time_start: !editItem ? (autoStart || f.time_start) : (f.time_start || autoStart),
-                              time_end: !editItem ? (autoEnd || f.time_end) : (f.time_end || autoEnd),
-                              day_of_week: !editItem ? (autoDays || f.day_of_week) : (f.day_of_week || autoDays),
                             }));
                           }
                         }}
