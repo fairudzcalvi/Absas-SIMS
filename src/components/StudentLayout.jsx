@@ -5,7 +5,7 @@ import StudentSidebar from './StudentSidebar';
 import MobileNavbar from './MobileNavbar';
 
 export default function StudentLayout() {
-  const { session, role } = useAuth();
+  const { session, role, isPasswordRecovery } = useAuth();
   const location = useLocation();
   // Sidebar is open only for the route it was opened on, so navigating closes it
   // automatically without resetting state inside an effect.
@@ -23,7 +23,7 @@ export default function StudentLayout() {
     return <div style={styles.loading}>Loading...</div>;
   }
 
-  if (!session) return <Navigate to="/login" replace />;
+  if (!session || isPasswordRecovery) return <Navigate to="/login" replace />;
   if (role === 'admin')   return <Navigate to="/dashboard" replace />;
   if (role === 'teacher') return <Navigate to="/teacher" replace />;
   if (role !== 'student') return <Navigate to="/login" replace />;

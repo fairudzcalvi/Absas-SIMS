@@ -10,10 +10,18 @@ const supabase = createClient(
 /* eslint-disable react-refresh/only-export-components */
 export const AuthContext = createContext(null);
 
+function hasRecoveryUrlParams() {
+  if (typeof window === 'undefined') return false;
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  return hash.includes('type=recovery') || new URLSearchParams(search).get('type') === 'recovery';
+}
+
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(undefined); // undefined = loading
   const [role, setRole]       = useState(null);       // null = not resolved yet, 'admin' | 'teacher' | 'student' | 'unknown'
   const [profile, setProfile] = useState(null);        // the matching admins/faculty/students row
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(hasRecoveryUrlParams);
   const [schoolYears, setSchoolYears]                   = useState([]);
   const [activeSchoolYear, setActiveSchoolYear]         = useState(null);
   const [selectedSchoolYear, setSelectedSchoolYear]     = useState(null);
@@ -220,7 +228,12 @@ export function AuthProvider({ children }) {
       }
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      } else if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+      }
       setSession(session);
       resolveRole(session);
       if (session) {
@@ -241,6 +254,7 @@ export function AuthProvider({ children }) {
 
   async function logout() {
     await supabase.auth.signOut();
+    setIsPasswordRecovery(false);
     setRole(null);
     setProfile(null);
   }
@@ -251,6 +265,8 @@ export function AuthProvider({ children }) {
       supabase,
       role,
       profile,
+      isPasswordRecovery,
+      clearPasswordRecovery: () => setIsPasswordRecovery(false),
       schoolYears,
       activeSchoolYear,
       selectedSchoolYear,

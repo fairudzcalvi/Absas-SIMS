@@ -13,7 +13,7 @@ const ROLE_HOME = {
 };
 
 export default function LoginPage() {
-  const { session, supabase, role, logout } = useAuth();
+  const { session, supabase, role, isPasswordRecovery, clearPasswordRecovery, logout } = useAuth();
   const [email, setEmail]       = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -23,10 +23,169 @@ export default function LoginPage() {
   const [resetInput, setResetInput]     = useState('');
   const [resetSending, setResetSending] = useState(false);
   const [resetStatus, setResetStatus]   = useState({ type: '', text: '' });
+  const [newPassword, setNewPassword]                 = useState('');
+  const [confirmPassword, setConfirmPassword]         = useState('');
+  const [showRecoveryPassword, setShowRecoveryPassword] = useState(false);
+  const [recoverySaving, setRecoverySaving]           = useState(false);
+  const [recoveryStatus, setRecoveryStatus]           = useState({ type: '', text: '' });
+
+  async function handleCompletePasswordReset(e) {
+    e.preventDefault();
+    setRecoveryStatus({ type: '', text: '' });
+    if (newPassword.length < 8) {
+      setRecoveryStatus({ type: 'error', text: 'New password must be at least 8 characters long.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setRecoveryStatus({ type: 'error', text: 'Passwords do not match.' });
+      return;
+    }
+
+    setRecoverySaving(true);
+    try {
+      const { error: updErr } = await supabase.auth.updateUser({ password: newPassword });
+      if (updErr) throw updErr;
+      if (typeof window !== 'undefined') {
+        window.history.replaceState(null, '', '/login');
+      }
+      setNewPassword('');
+      setConfirmPassword('');
+      setRecoveryStatus({
+        type: 'success',
+        text: 'Your portal password has been updated. You can now continue to your portal or sign in with your new password.',
+      });
+    } catch (err) {
+      setRecoveryStatus({
+        type: 'error',
+        text: err.message || 'Unable to update password. Please request a fresh reset link.',
+      });
+    } finally {
+      setRecoverySaving(false);
+    }
+  }
+
+  function exitRecoveryMode(shouldLogout = false) {
+    if (typeof window !== 'undefined') {
+      window.history.replaceState(null, '', '/login');
+    }
+    setNewPassword('');
+    setConfirmPassword('');
+    setRecoveryStatus({ type: '', text: '' });
+    clearPasswordRecovery();
+    if (shouldLogout) logout();
+  }
 
   // Still resolving session on page load
   if (session === undefined) {
     return <div style={styles.loadScreen}>Loading...</div>;
+  }
+
+  // Password recovery link opened: allow user to set a new password before entering portal
+  if (session && isPasswordRecovery) {
+    const resetDone = recoveryStatus.type === 'success';
+    return (
+      <div style={styles.wrapper}>
+        <div style={styles.card} className="login-card-responsive">
+          <div style={styles.logoWrap}>
+            <img src={schoolLogo} alt="ABSAS Logo" style={styles.logo} />
+          </div>
+          <h1 style={styles.title}>A.B. Simpson Alliance School</h1>
+          <p style={styles.subtitle}>Set New Portal Password</p>
+
+          {resetDone ? (
+            <div style={styles.form}>
+              <p style={{
+                color: '#166534',
+                backgroundColor: '#f0fdf4',
+                border: '1px solid #bbf7d0',
+                borderRadius: '6px',
+                padding: '12px',
+                fontSize: '13px',
+                margin: 0,
+                lineHeight: '1.5',
+              }}>
+                {recoveryStatus.text}
+              </p>
+              <button
+                type="button"
+                style={styles.loginBtn}
+                onClick={() => exitRecoveryMode(false)}
+              >
+                Continue to Portal
+              </button>
+              <button
+                type="button"
+                style={styles.forgotBtn}
+                onClick={() => exitRecoveryMode(true)}
+              >
+                Back to Login
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleCompletePasswordReset} style={styles.form}>
+              <div style={{ fontSize: '13px', color: '#555', lineHeight: '1.5' }}>
+                Enter a new password for <strong>{session.user?.email}</strong> (minimum 8 characters).
+              </div>
+              <div style={styles.fieldGroup}>
+                <label style={styles.label}>New Password</label>
+                <div style={styles.passwordWrapper}>
+                  <input
+                    type={showRecoveryPassword ? 'text' : 'password'}
+                    placeholder="Enter new password (min 8 chars)"
+                    value={newPassword}
+                    onChange={e => setNewPassword(e.target.value)}
+                    style={styles.passwordInput}
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryPassword(prev => !prev)}
+                    style={styles.eyeBtn}
+                    aria-label={showRecoveryPassword ? 'Hide password' : 'Show password'}
+                    title={showRecoveryPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showRecoveryPassword ? <IcoEyeOff /> : <IcoEye />}
+                  </button>
+                </div>
+              </div>
+              <div style={styles.fieldGroup}>
+                <label style={styles.label}>Confirm New Password</label>
+                <input
+                  type={showRecoveryPassword ? 'text' : 'password'}
+                  placeholder="Re-enter new password"
+                  value={confirmPassword}
+                  onChange={e => setConfirmPassword(e.target.value)}
+                  style={styles.input}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                />
+              </div>
+
+              {recoveryStatus.text && <p style={styles.error}>{recoveryStatus.text}</p>}
+
+              <button
+                type="submit"
+                style={{ ...styles.loginBtn, opacity: recoverySaving ? 0.7 : 1 }}
+                disabled={recoverySaving}
+              >
+                {recoverySaving ? 'Updating Password...' : 'Save New Password'}
+              </button>
+
+              <button
+                type="button"
+                style={styles.forgotBtn}
+                onClick={() => exitRecoveryMode(true)}
+              >
+                Cancel and Back to Login
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    );
   }
 
   // Logged in + role known → go to correct portal

@@ -5,7 +5,7 @@ import Sidebar from './Sidebar';
 import MobileNavbar from './MobileNavbar';
 
 export default function DashboardLayout() {
-  const { session, role, selectedSchoolYear, activeSchoolYear, setSelectedSchoolYear, isHistoricalYear } = useAuth();
+  const { session, role, isPasswordRecovery, selectedSchoolYear, activeSchoolYear, setSelectedSchoolYear, isHistoricalYear } = useAuth();
   const location = useLocation();
   // Sidebar is open only for the route it was opened on, so navigating closes it
   // automatically without resetting state inside an effect.
@@ -21,7 +21,7 @@ export default function DashboardLayout() {
     return <div style={styles.loading}>Loading...</div>;
   }
 
-  if (!session) return <Navigate to="/login" replace />;
+  if (!session || isPasswordRecovery) return <Navigate to="/login" replace />;
   if (role === 'teacher') return <Navigate to="/teacher" replace />;
   if (role === 'student') return <Navigate to="/student" replace />;
   if (role !== 'admin') return <Navigate to="/login" replace />;
