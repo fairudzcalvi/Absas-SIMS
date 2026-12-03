@@ -42,7 +42,7 @@ const STATUS_COLORS = {
 };
 
 export default function StudentAttendancePage() {
-  const { supabase, profile, selectedSchoolYear, activeSchoolYear } = useAuth();
+  const { supabase, profile, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const [records, setRecords]   = useState([]);
   const [loading, setLoading]   = useState(false);
@@ -75,7 +75,7 @@ export default function StudentAttendancePage() {
           if (currentSy.start_date && currentSy.end_date && r.date) {
             return r.date >= currentSy.start_date && r.date <= currentSy.end_date;
           }
-          return true;
+          return !isHistoricalYear;
         }
         return false;
       });
@@ -84,7 +84,7 @@ export default function StudentAttendancePage() {
     }
     fetch();
     return () => { ignore = true; };
-  }, [supabase, profile, monthFilter, currentSy]);
+  }, [supabase, profile, monthFilter, currentSy, isHistoricalYear]);
 
   const counts = records.reduce((acc, r) => {
     const k = (r.status ?? '').toLowerCase();

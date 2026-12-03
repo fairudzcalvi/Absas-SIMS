@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
+import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 
 /* ── SVG Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoUser() {
@@ -43,8 +44,23 @@ function Field({ label, value, fullWidth = false }) {
 }
 
 export default function StudentProfilePage() {
-  const { profile, session, supabase } = useAuth();
+  const { profile, session, supabase, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
+  const currentSy = selectedSchoolYear || activeSchoolYear;
   const s = profile ?? {};
+  const [sySnapshot, setSySnapshot] = useState(null);
+
+  useEffect(() => {
+    let ignore = false;
+    async function loadSnapshot() {
+      const snap = await fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear });
+      if (!ignore) setSySnapshot(snap);
+    }
+    loadSnapshot();
+    return () => { ignore = true; };
+  }, [supabase, profile, currentSy, isHistoricalYear]);
+
+  const displayGrade = sySnapshot ? sySnapshot.gradeLevel : (isHistoricalYear ? null : s.grade_level);
+  const displaySection = sySnapshot ? sySnapshot.sectionName : (isHistoricalYear ? '' : s.section_name);
 
   const [newPassword, setNewPassword]         = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -126,10 +142,19 @@ export default function StudentProfilePage() {
               <div style={{ fontSize: '13px', color: '#555', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 <span><strong>DepEd LRN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</span></span>
                 <span>•</span>
-                <span><strong>Grade &amp; Section:</strong> {formatGradeSection(s.grade_level, s.section_name)}</span>
+                <span>
+                  <strong>Grade &amp; Section ({currentSy?.year_label || 'Active S.Y.'}):</strong>{' '}
+                  {displayGrade ? formatGradeSection(displayGrade, displaySection) : 'Not enrolled in this S.Y.'}
+                </span>
               </div>
             </div>
           </div>
+
+          {isHistoricalYear && sySnapshot && !sySnapshot.enrolled && (
+            <div style={{ margin: '0 20px 16px', padding: '10px 14px', borderRadius: '6px', background: '#fffbeb', border: '1px solid #fde68a', fontSize: '13px', color: '#92400e' }}>
+              No active enrollment record found for S.Y. {currentSy?.year_label}. Historical placement fields appear blank for school years you were not enrolled in.
+            </div>
+          )}
 
           {/* Form Fields Grid */}
           <div style={styles.grid}>
@@ -143,8 +168,8 @@ export default function StudentProfilePage() {
             <Field label="Email Address" value={s.email || session?.user?.email} fullWidth />
             <Field label="Nationality"   value={s.nationality ?? 'Filipino'} />
             <Field label="Age"           value={s.age} />
-            <Field label="Grade Level"   value={s.grade_level ? `Grade ${s.grade_level}` : undefined} />
-            <Field label="Section"       value={cleanSectionName(s.section_name, s.grade_level)} />
+            <Field label="Grade Level"   value={displayGrade ? `Grade ${displayGrade}` : undefined} />
+            <Field label="Section"       value={displaySection ? cleanSectionName(displaySection, displayGrade) : undefined} />
           </div>
         </div>
 

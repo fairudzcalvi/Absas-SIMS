@@ -9,6 +9,7 @@ import {
   NO_REFUND_DISCLAIMER,
   calculateProratedTuition,
   calculateStackedDiscount,
+  resolveAutoSiblingEligibility,
 } from '../utils/financeRules';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
@@ -159,6 +160,7 @@ export default function EnrollmentPage() {
   const [wizardForm, setWizardForm]   = useState(INITIAL_WIZARD_FORM);
   const [saving, setSaving]           = useState(false);
   const [wizardError, setWizardError] = useState('');
+  const [siblingOptOut, setSiblingOptOut] = useState(false);
 
   // View / Print Slip Modal
   const [viewSlip, setViewSlip] = useState(null);
@@ -278,6 +280,20 @@ export default function EnrollmentPage() {
     return true;
   });
 
+  const enrolledInSySet = new Set(activeSyEnrollments.map(e => e.student_record_id));
+  const siblingCandidatePool = students.filter(s => {
+    const st = String(s.status ?? 'Active').toLowerCase();
+    return enrolledInSySet.has(s.student_record_id) ||
+      (!s.is_archived && !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes(st));
+  });
+  const wizardSiblingInfo = resolveAutoSiblingEligibility({
+    targetStudent: wizardForm,
+    allStudents: siblingCandidatePool,
+    scholarships,
+    primaryGrantId: wizardForm.scholarship_id,
+    secondaryGrantId: wizardForm.secondary_scholarship_id,
+  });
+
   /* Open Wizard Modal */
   function openIntakeWizard(mode = 'new') {
     const isRepeater = mode === 'repeater';
@@ -295,6 +311,7 @@ export default function EnrollmentPage() {
         .catch(() => { /* ID will be generated on save instead */ });
     }
     setPriorGradesInfo(null);
+    setSiblingOptOut(false);
     setWizardStep(mode === 'continuing' || mode === 'repeater' ? 1 : 2);
     setWizardError('');
     setWizardOpen(true);
@@ -305,16 +322,33 @@ export default function EnrollmentPage() {
   useEffect(() => {
     const isNew = searchParams.get('new');
     const isContinuing = searchParams.get('continuing');
+    const studentParam = searchParams.get('student');
     if (isNew === 'true') {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
       openIntakeWizard('new');
       setSearchParams({}, { replace: true });
     } else if (isContinuing === 'true') {
-      openIntakeWizard('continuing');
-      setSearchParams({}, { replace: true });
+      if (studentParam) {
+        if (loading) return;
+        const match = students.find(s => String(s.student_record_id) === String(studentParam));
+        openIntakeWizard('continuing');
+        if (match) {
+          const existingEnr = enrollments.find(
+            e => e.student_record_id === match.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
+          );
+          const isGrad = (match.status || '').toLowerCase() === 'graduated';
+          if (!existingEnr && !isGrad) {
+            handleSelectExistingStudent(match, Number(match.grade_level) >= 12);
+          }
+        }
+        setSearchParams({}, { replace: true });
+      } else {
+        openIntakeWizard('continuing');
+        setSearchParams({}, { replace: true });
+      }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- run only when the query string changes
-  }, [searchParams]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- run only when the query string or loaded directory settles
+  }, [searchParams, loading]);
 
   /* Handle Continuing / Repeater Student Selection */
   async function handleSelectExistingStudent(student, asRepeater = null) {
@@ -370,6 +404,7 @@ export default function EnrollmentPage() {
       remarks:                  '',
     }));
     setWizardError('');
+    setSiblingOptOut(false);
     setWizardStep(2);
 
     setPriorGradesInfo({ loading: true, count: 0, avg: null, passedCount: 0, failedCount: 0 });
@@ -1242,9 +1277,9 @@ export default function EnrollmentPage() {
                           e => e.student_record_id === s.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
                         );
                         const isGrad = (s.status || '').toLowerCase() === 'graduated';
-                        const isArch = Boolean(s.is_archived);
-                        const canPromote = !existingEnr && !isGrad && !isArch && Number(s.grade_level) < 12;
-                        const canRepeat = !existingEnr && !isGrad && !isArch;
+                        const isArch = Boolean(s.is_archived) || (s.status || '').toLowerCase() === 'archived';
+                        const canPromote = !existingEnr && !isGrad && Number(s.grade_level) < 12;
+                        const canRepeat = !existingEnr && !isGrad;
 
                         return (
                           <div
@@ -1276,8 +1311,8 @@ export default function EnrollmentPage() {
                                   </span>
                                 )}
                                 {isArch && !isGrad && (
-                                  <span style={{ marginLeft: '8px', background: '#f8d7da', color: '#721c24', fontSize: '11px', padding: '1px 6px', borderRadius: '4px' }}>
-                                    Archived
+                                  <span style={{ marginLeft: '8px', background: '#fef3c7', color: '#92400e', fontSize: '11px', padding: '1px 6px', borderRadius: '4px' }}>
+                                    Archived (Will Reactivate)
                                   </span>
                                 )}
                               </div>
@@ -1459,6 +1494,33 @@ export default function EnrollmentPage() {
                       <input value={wizardForm.guardian_contact} onChange={e => setWizardForm(f => ({ ...f, guardian_contact: e.target.value }))} placeholder="09XX-XXX-XXXX" />
                     </div>
                   </div>
+
+                  {wizardSiblingInfo.matchedSiblings.length > 0 && (
+                    <div style={{ marginTop: '12px', padding: '12px 14px', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '8px', fontSize: '12.5px', color: '#166534' }}>
+                      <div style={{ fontWeight: '700', marginBottom: '4px' }}>
+                        Sibling Record Detected ({wizardSiblingInfo.matchedSiblings.length})
+                      </div>
+                      <div style={{ marginBottom: '4px' }}>
+                        Matching student(s) under the same parent/guardian record:{' '}
+                        <strong>
+                          {wizardSiblingInfo.matchedSiblings
+                            .map(s => `${s.first_name} ${s.last_name} (Gr. ${s.grade_level || '-'}${s.student_id ? ` - ${s.student_id}` : ''})`)
+                            .join(', ')}
+                        </strong>
+                      </div>
+                      <div style={{ fontSize: '12px' }}>
+                        {wizardSiblingInfo.alreadyHasSibling
+                          ? '10% Sibling Discount is already selected in Step 3.'
+                          : wizardSiblingInfo.hasFullWaiver
+                            ? 'Sibling discount skipped by policy: student holds a 100% tuition waiver.'
+                            : wizardSiblingInfo.canAutoApply && !siblingOptOut
+                              ? 'Eligible for 10% Sibling Discount — will be applied automatically in Step 3 unless cleared.'
+                              : wizardSiblingInfo.eligible
+                                ? 'Eligible for 10% Sibling Discount (available to apply in Step 3).'
+                                : 'Matched under same parent/guardian record (configure an active Sibling Discount program in Scholarships to auto-apply).'}
+                      </div>
+                    </div>
+                  )}
 
                   {wizardForm.enrollment_type === 'Transferee' && (
                     <div style={{ marginTop: '14px', padding: '14px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px' }}>
@@ -1664,7 +1726,15 @@ export default function EnrollmentPage() {
                       <label>Secondary Stackable Discount (e.g. Sibling Discount)</label>
                       <select
                         value={wizardForm.secondary_scholarship_id}
-                        onChange={e => setWizardForm(f => ({ ...f, secondary_scholarship_id: e.target.value }))}
+                        onChange={e => {
+                          const val = e.target.value;
+                          if (!val && wizardSiblingInfo.siblingGrant && String(wizardForm.secondary_scholarship_id) === String(wizardSiblingInfo.siblingGrant.id)) {
+                            setSiblingOptOut(true);
+                          } else if (val) {
+                            setSiblingOptOut(false);
+                          }
+                          setWizardForm(f => ({ ...f, secondary_scholarship_id: val }));
+                        }}
                       >
                         <option value="">None</option>
                         {scholarships
@@ -1676,6 +1746,41 @@ export default function EnrollmentPage() {
                           ))}
                       </select>
                     </div>
+
+                    {wizardSiblingInfo.matchedSiblings.length > 0 && (
+                      <div style={{ gridColumn: '1 / -1', marginTop: '4px', padding: '10px 12px', borderRadius: '6px', background: '#f0fdf4', border: '1px solid #bbf7d0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <div style={{ fontSize: '12px', color: '#166534' }}>
+                          <strong>Matched Sibling(s):</strong>{' '}
+                          {wizardSiblingInfo.matchedSiblings.map(s => `${s.first_name} ${s.last_name} (Gr. ${s.grade_level || '-'})`).join(', ')}
+                          {' — '}
+                          {wizardSiblingInfo.alreadyHasSibling
+                            ? '10% Sibling Discount applied.'
+                            : wizardSiblingInfo.hasFullWaiver
+                              ? 'Skipped by school rules (100% tuition waiver already applied).'
+                              : wizardSiblingInfo.eligible
+                                ? 'Eligible for 10% Sibling Discount.'
+                                : 'No active Sibling Discount program configured.'}
+                        </div>
+                        {wizardSiblingInfo.eligible && !wizardSiblingInfo.alreadyHasSibling && wizardSiblingInfo.siblingGrant && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ borderColor: '#15803d', color: '#15803d', background: '#fff' }}
+                            onClick={() => {
+                              const gId = String(wizardSiblingInfo.siblingGrant.id);
+                              setSiblingOptOut(false);
+                              setWizardForm(f => ({
+                                ...f,
+                                secondary_scholarship_id: !f.secondary_scholarship_id || f.scholarship_id ? gId : f.secondary_scholarship_id,
+                                scholarship_id: f.secondary_scholarship_id && !f.scholarship_id ? gId : f.scholarship_id,
+                              }));
+                            }}
+                          >
+                            Apply 10% Sibling Discount
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {wizardForm.enrollment_type === 'Transferee' && wizardForm.grade_level && (
                       <div className="form-group" style={{ gridColumn: '1 / -1', background: '#fffbeb', border: '1px solid #fde68a', padding: '10px 12px', borderRadius: '6px', fontSize: '12px', color: '#78350f' }}>
@@ -1866,6 +1971,9 @@ export default function EnrollmentPage() {
                           setWizardError('Please select a Senior High School strand.');
                           return;
                         }
+                      }
+                      if (wizardStep === 2 && wizardSiblingInfo.canAutoApply && !siblingOptOut && wizardSiblingInfo.siblingGrant) {
+                        setWizardForm(f => (f.secondary_scholarship_id ? f : { ...f, secondary_scholarship_id: String(wizardSiblingInfo.siblingGrant.id) }));
                       }
                       setWizardError('');
                       setWizardStep(s => s + 1);

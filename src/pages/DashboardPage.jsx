@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { cleanSectionName } from '../utils/formatters';
+import { isFacultyAssignedInSy } from '../utils/teacherRoster';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
 function IcoHome() {
@@ -157,19 +158,24 @@ export default function DashboardPage() {
   useEffect(() => {
     async function fetchStats() {
       setLoadingStats(true);
-      const [studentsRes, facultyRes, secRes, enrRes] = await Promise.all([
+      const [studentsRes, facultyRes, secRes, enrRes, schedRes] = await Promise.all([
         supabase
           .from('students')
           .select('student_record_id, student_id, lrn_id, first_name, last_name, grade_level, section_name, created_at, status, is_archived')
           .order('created_at', { ascending: false }),
         supabase
           .from('faculty')
-          .select('faculty_record_id, employment_status, is_archived'),
+          .select('faculty_record_id, faculty_id, email, first_name, last_name, employment_status, is_archived'),
         currentSy?.id
-          ? supabase.from('sections').select('id, section_name').eq('school_year_id', currentSy.id)
+          ? supabase.from('sections').select('id, section_name, adviser_id').eq('school_year_id', currentSy.id)
           : Promise.resolve({ data: [] }),
         currentSy?.id
           ? supabase.from('enrollments').select('*').eq('school_year_id', currentSy.id).order('created_at', { ascending: false })
+          : Promise.resolve({ data: [] }),
+        currentSy?.id
+          ? (currentSy?.year_label
+              ? supabase.from('schedules').select('faculty_id, faculty_record_id, teacher, teacher_name').or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
+              : supabase.from('schedules').select('faculty_id, faculty_record_id, teacher, teacher_name').eq('school_year_id', currentSy.id))
           : Promise.resolve({ data: [] }),
       ]);
 
@@ -180,9 +186,15 @@ export default function DashboardPage() {
 
       const allStu = studentsRes.data ?? [];
       const activeStu = allStu.filter(s => !s.is_archived && !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes((s.status || 'active').toLowerCase()));
-      const activeFacCount = (facultyRes.data ?? []).filter(
-        f => !f.is_archived && !['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes((f.employment_status || 'active').toLowerCase())
-      ).length;
+      const permanentFacExit = ['resigned', 'retired', 'terminated', 'transferred'];
+      const activeFacCount = (isHistoricalYear && currentSy?.id)
+        ? (facultyRes.data ?? []).filter(
+            f => !permanentFacExit.includes((f.employment_status || 'active').toLowerCase()) &&
+              isFacultyAssignedInSy(f, schedRes.data ?? [], secRes.data ?? [])
+          ).length
+        : (facultyRes.data ?? []).filter(
+            f => !f.is_archived && !['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes((f.employment_status || 'active').toLowerCase())
+          ).length;
       const syEnrs = enrRes.data ?? [];
       const latestByStu = new Map();
       for (const e of syEnrs) {
@@ -198,16 +210,16 @@ export default function DashboardPage() {
           activeSyEnrs.push(e);
         }
       }
+      const activeStuIds = new Set(activeStu.map(s => s.student_record_id));
       const uniqueSyEnrIds = new Set(activeSyEnrs.map(e => e.student_record_id));
-      const activeStudentPopulation = isHistoricalYear
-        ? uniqueSyEnrIds.size
-        : new Set([
-            ...activeStu.filter(s => !droppedInSyIds.has(s.student_record_id)).map(s => s.student_record_id),
-            ...uniqueSyEnrIds,
-          ]).size;
+      const activeStudentPopulation = currentSy?.id
+        ? (isHistoricalYear
+            ? uniqueSyEnrIds.size
+            : Array.from(uniqueSyEnrIds).filter(id => activeStuIds.has(id)).length)
+        : activeStu.length;
 
-      // Show latest active S.Y. enrollments (excluding Dropped / Transferred Out), or recent active students if none yet
-      const recentList = syEnrs.length > 0
+      // Show enrollments strictly scoped to selected S.Y. (excluding Dropped / Transferred Out)
+      const recentList = currentSy?.id
         ? syEnrs
             .filter(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status))
             .slice(0, 10)
@@ -226,7 +238,7 @@ export default function DashboardPage() {
                 status: e.enrollment_status || 'Enrolled',
               };
             })
-        : (!isHistoricalYear ? activeStu.slice(0, 10) : []);
+        : activeStu.slice(0, 10);
 
       setStats({
         students: activeStudentPopulation,

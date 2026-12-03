@@ -155,10 +155,9 @@ export default function ClassListPage() {
           });
       } else {
         list = list
-          .filter(s => !excludedInSy.has(s.student_record_id))
+          .filter(s => enrByStu.has(s.student_record_id) && !excludedInSy.has(s.student_record_id))
           .map(s => {
             const e = enrByStu.get(s.student_record_id);
-            if (!e) return s;
             const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
             return {
               ...s,

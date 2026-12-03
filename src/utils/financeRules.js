@@ -217,3 +217,107 @@ export function evaluateFinancialHold({
     amountPaid,
   };
 }
+
+/** Normalize parent/guardian full name for case- and punctuation-insensitive comparison. */
+export function normalizeGuardianName(name) {
+  return String(name ?? '')
+    .toLowerCase()
+    .replace(/[.,'-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Normalize a phone/contact number to canonical trailing digits for sibling matching. */
+export function normalizeContactDigits(contact) {
+  const digits = String(contact ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+/** True when a grant covers 100% of tuition (already full tuition waiver). */
+export function isFullTuitionWaiver(grant) {
+  return Boolean(grant && grant.discount_type === 'percentage' && Number(grant.discount_value) >= 100);
+}
+
+/** Pick the active, non-archived Sibling Discount (10%) row from `scholarships`. */
+export function findSiblingGrant(scholarships = []) {
+  return (scholarships ?? []).find(
+    s => !s.is_archived && s.is_active !== false && isSiblingDiscount(s)
+  ) || (scholarships ?? []).find(s => !s.is_archived && isSiblingDiscount(s)) || null;
+}
+
+/**
+ * Find other student records sharing the same registered parent/guardian information.
+ * Matches when normalized guardian_name is identical (>= 4 chars) or when normalized
+ * guardian_contact digits match (>= 7 digits) with compatible/non-conflicting guardian names.
+ */
+export function findMatchedSiblings(targetStudent, allStudents = []) {
+  if (!targetStudent) return [];
+  const targetRecId = targetStudent.student_record_id != null ? String(targetStudent.student_record_id) : '';
+  const targetLrn = String(targetStudent.lrn_id ?? '').trim();
+  const targetStuId = String(targetStudent.student_id ?? '').trim();
+
+  const targetGName = normalizeGuardianName(targetStudent.guardian_name);
+  const targetGContact = normalizeContactDigits(targetStudent.guardian_contact);
+  if (targetGName.length < 4 && targetGContact.length < 7) return [];
+
+  const targetTokens = targetGName ? targetGName.split(' ').filter(t => t.length >= 2) : [];
+  const excludedStatuses = ['dropped', 'transferred', 'transferred out'];
+
+  return (allStudents ?? []).filter(other => {
+    if (!other) return false;
+    if (targetRecId && String(other.student_record_id) === targetRecId) return false;
+    if (targetLrn && String(other.lrn_id ?? '').trim() === targetLrn) return false;
+    if (targetStuId && String(other.student_id ?? '').trim() === targetStuId) return false;
+
+    const stLower = String(other.status ?? 'Active').toLowerCase();
+    if (excludedStatuses.includes(stLower)) return false;
+
+    const otherGName = normalizeGuardianName(other.guardian_name);
+    const otherGContact = normalizeContactDigits(other.guardian_contact);
+
+    if (targetGName.length >= 4 && otherGName.length >= 4 && targetGName === otherGName) {
+      return true;
+    }
+
+    if (targetGContact.length >= 7 && otherGContact.length >= 7 && targetGContact === otherGContact) {
+      if (!targetGName || !otherGName) return true;
+      const otherTokens = otherGName.split(' ').filter(t => t.length >= 2);
+      const sharesNameToken = targetTokens.some(t => otherTokens.includes(t));
+      return sharesNameToken || targetGName === otherGName;
+    }
+
+    return false;
+  });
+}
+
+/**
+ * Determine whether the 10% sibling discount should be auto-applied given existing grants
+ * and matched siblings. Subject to school eligibility rules (no duplicate sibling discount,
+ * skipped when student already holds a 100% tuition waiver).
+ */
+export function resolveAutoSiblingEligibility({
+  targetStudent,
+  allStudents = [],
+  scholarships = [],
+  primaryGrantId = '',
+  secondaryGrantId = '',
+}) {
+  const matchedSiblings = findMatchedSiblings(targetStudent, allStudents);
+  const siblingGrant = findSiblingGrant(scholarships);
+  const priGrant = (scholarships ?? []).find(s => String(s.id) === String(primaryGrantId)) || null;
+  const secGrant = (scholarships ?? []).find(s => String(s.id) === String(secondaryGrantId)) || null;
+
+  const alreadyHasSibling = isSiblingDiscount(priGrant) || isSiblingDiscount(secGrant);
+  const hasFullWaiver = isFullTuitionWaiver(priGrant) || isFullTuitionWaiver(secGrant);
+  const eligible = matchedSiblings.length > 0 && Boolean(siblingGrant) && !hasFullWaiver;
+
+  return {
+    matchedSiblings,
+    siblingGrant,
+    alreadyHasSibling,
+    hasFullWaiver,
+    eligible,
+    canAutoApply: eligible && !alreadyHasSibling && !secondaryGrantId,
+  };
+}

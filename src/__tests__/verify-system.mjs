@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findMatchedSiblings, resolveAutoSiblingEligibility } from '../utils/financeRules.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -124,6 +125,60 @@ test('FinancePage isolates invoices, payments, and discounts by school year', ()
 
   assert.ok(code.includes('currentSy'), 'Must compute currentSy');
   assert.ok(code.includes('school_year_id'), 'Must query finances by school_year_id');
+  assert.ok(
+    !code.includes('(isViewingActiveSy && !droppedOnly)'),
+    'FinancePage must not auto-include unenrolled active students when switching active school year'
+  );
+});
+
+test('Active students do not leak across school years in Overview, Student Records, Transcripts, or Teacher rosters', () => {
+  const dashCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'DashboardPage.jsx'), 'utf8');
+  assert.ok(
+    !dashCode.includes('!isHistoricalYear ? activeStu.slice'),
+    'DashboardPage must not fall back to global activeStu when selected S.Y. has zero enrollments'
+  );
+
+  const stuCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'StudentsPage.jsx'), 'utf8');
+  assert.ok(
+    !stuCode.includes("return !e || !['Dropped', 'Transferred Out'].includes(e.enrollment_status)"),
+    'StudentsPage must require an enrollment row for currentSy when currentSy.id exists'
+  );
+
+  const trCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'), 'utf8');
+  assert.ok(
+    trCode.includes('currentSy?.id && !enrByStu.has(s.student_record_id)'),
+    'TranscriptsPage must require an active enrollment in currentSy.id'
+  );
+
+  const classListCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'ClassListPage.jsx'), 'utf8');
+  assert.ok(
+    classListCode.includes('enrByStu.has(s.student_record_id) && !excludedInSy.has(s.student_record_id)'),
+    'ClassListPage must scope active S.Y. roster to students enrolled in currentSy.id'
+  );
+
+  const rosterCode = fs.readFileSync(path.join(rootDir, 'src', 'utils', 'teacherRoster.js'), 'utf8');
+  assert.ok(
+    rosterCode.includes('!currentSy?.id && !isHistoricalYear'),
+    'fetchScopedStudents must only fall back to global students when no school_years row exists'
+  );
+
+  const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
+  assert.ok(
+    facCode.includes('isHistoricalYear') && facCode.includes('isFacultyAssignedInSy'),
+    'FacultyPage must scope faculty records by selected school year and support archived historical view'
+  );
+
+  const settingsCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SettingsPage.jsx'), 'utf8');
+  assert.ok(
+    settingsCode.includes('isFacultyAssignedInSy') && settingsCode.includes("status: 'Archived'") && settingsCode.includes("employment_status: 'Archived'"),
+    'SettingsPage handleSetActiveSY must move un-enrolled students and unassigned faculty to Archived when switching active school year'
+  );
+
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(
+    enrCode.includes('const canPromote = !existingEnr && !isGrad && Number(s.grade_level) < 12;'),
+    'EnrollmentPage must allow promoting archived prior-year students into the new active school year'
+  );
 });
 
 test('Class sections are strictly partitioned by school year with copy support across modules', () => {
@@ -313,6 +368,16 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherSchedulesPage.jsx'),
     path.join(rootDir, 'src', 'pages', 'teacher', 'ClassListPage.jsx'),
     path.join(rootDir, 'src', 'pages', 'student', 'StudentGradesPage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'student', 'StudentProfilePage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'student', 'StudentSchedulesPage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'student', 'StudentTranscriptPage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'student', 'StudentAttendancePage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx'),
+    path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'),
+    path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
+    path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
+    path.join(rootDir, 'src', 'components', 'StudentLayout.jsx'),
   ];
 
   const emojiRegex = /[\u{1F300}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1F1E0}-\u{1F1FF}]/u;
@@ -322,6 +387,115 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     const match = content.match(emojiRegex);
     assert.ok(!match, `File ${path.basename(file)} contains an emoji: ${match ? match[0] : ''}`);
   }
+});
+
+// ==========================================
+// TEST SUITE 6: Post-Defense Panelist Revisions
+// ==========================================
+
+test('Sibling detection matches shared parent/guardian records and respects eligibility rules', () => {
+  const roster = [
+    {
+      student_record_id: 's-1',
+      student_id: '2026-0001',
+      first_name: 'Juan',
+      last_name: 'Dela Cruz',
+      guardian_name: 'Maria Santos-Dela Cruz',
+      guardian_contact: '0917-555-1234',
+      status: 'Active',
+    },
+    {
+      student_record_id: 's-2',
+      student_id: '2026-0002',
+      first_name: 'Ana',
+      last_name: 'Dela Cruz',
+      guardian_name: '  maria santos dela cruz ',
+      guardian_contact: '+63 917 555 1234',
+      status: 'Active',
+    },
+    {
+      student_record_id: 's-3',
+      student_id: '2026-0003',
+      first_name: 'Pedro',
+      last_name: 'Dela Cruz',
+      guardian_name: 'Maria Santos Dela Cruz',
+      guardian_contact: '09175551234',
+      status: 'Dropped',
+    },
+  ];
+  const grants = [
+    { id: 'sch-esc', code: 'ESC', name: 'ESC Grant', discount_type: 'fixed_amount', discount_value: 9000, is_active: true },
+    { id: 'sch-sib', code: 'SIBLING-10', name: 'Sibling Discount', discount_type: 'percentage', discount_value: 10, is_active: true },
+    { id: 'sch-full', code: 'ACAD-100', name: 'Academic Full Scholar', discount_type: 'percentage', discount_value: 100, is_active: true },
+  ];
+
+  const matched = findMatchedSiblings(roster[1], roster);
+  assert.equal(matched.length, 1, 'Should exclude self and dropped sibling, matching 1 active sibling');
+  assert.equal(matched[0].student_record_id, 's-1');
+
+  const eligibleRes = resolveAutoSiblingEligibility({
+    targetStudent: roster[1],
+    allStudents: roster,
+    scholarships: grants,
+    primaryGrantId: 'sch-esc',
+    secondaryGrantId: '',
+  });
+  assert.equal(eligibleRes.eligible, true);
+  assert.equal(eligibleRes.canAutoApply, true, 'Should auto-apply 10% sibling discount into open secondary slot');
+  assert.equal(eligibleRes.siblingGrant?.id, 'sch-sib');
+
+  const fullWaiverRes = resolveAutoSiblingEligibility({
+    targetStudent: roster[1],
+    allStudents: roster,
+    scholarships: grants,
+    primaryGrantId: 'sch-full',
+    secondaryGrantId: '',
+  });
+  assert.equal(fullWaiverRes.hasFullWaiver, true);
+  assert.equal(fullWaiverRes.eligible, false, 'Should block sibling discount when 100% waiver already applies');
+  assert.equal(fullWaiverRes.canAutoApply, false);
+
+  const dupRes = resolveAutoSiblingEligibility({
+    targetStudent: roster[1],
+    allStudents: roster,
+    scholarships: grants,
+    primaryGrantId: 'sch-sib',
+    secondaryGrantId: '',
+  });
+  assert.equal(dupRes.alreadyHasSibling, true);
+  assert.equal(dupRes.canAutoApply, false, 'Should not duplicate existing sibling discount');
+});
+
+test('All 3 portals (Admin, Teacher, Student) anchor roles and include SchoolYearSelector', () => {
+  const authCode = fs.readFileSync(path.join(rootDir, 'src', 'contexts', 'AuthContext.jsx'), 'utf8');
+  assert.ok(authCode.includes("eq('user_id', authUid)"), 'AuthContext should anchor profile lookup on user_id');
+  assert.ok(authCode.includes("findAnchoredProfile('admins')"), 'AuthContext must check admins table');
+  assert.ok(authCode.includes("findAnchoredProfile('faculty')"), 'AuthContext must check faculty table');
+  assert.ok(authCode.includes("findAnchoredProfile('students')"), 'AuthContext must check students table');
+
+  const adminSidebar = fs.readFileSync(path.join(rootDir, 'src', 'components', 'Sidebar.jsx'), 'utf8');
+  const teacherSidebar = fs.readFileSync(path.join(rootDir, 'src', 'components', 'TeacherSidebar.jsx'), 'utf8');
+  const studentSidebar = fs.readFileSync(path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'), 'utf8');
+  const studentLayout = fs.readFileSync(path.join(rootDir, 'src', 'components', 'StudentLayout.jsx'), 'utf8');
+
+  assert.ok(adminSidebar.includes('<SchoolYearSelector'), 'Admin sidebar must include SchoolYearSelector');
+  assert.ok(adminSidebar.includes('/dashboard/scholarships'), 'Admin sidebar must link to Scholarships & Grants');
+  assert.ok(teacherSidebar.includes('<SchoolYearSelector'), 'Teacher sidebar must include SchoolYearSelector');
+  assert.ok(studentSidebar.includes('<SchoolYearSelector'), 'Student sidebar must include SchoolYearSelector');
+  assert.ok(studentLayout.includes('Viewing archived records for'), 'StudentLayout must show historical S.Y. notice');
+});
+
+test('Settings School Year modal is editable before activation and Scholarships module is routed', () => {
+  const settingsCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SettingsPage.jsx'), 'utf8');
+  assert.ok(settingsCode.includes('function openSyModal(sy = null)'), 'SettingsPage must define openSyModal');
+  assert.ok(settingsCode.includes('async function handleSaveSchoolYear(e)'), 'SettingsPage must define handleSaveSchoolYear');
+  assert.ok(settingsCode.includes('Edit School Year'), 'SettingsPage must render editable School Year modal header');
+  assert.ok(settingsCode.includes('onClick={() => openSyModal(sy)}'), 'School year cards must provide Edit button');
+
+  const appCode = fs.readFileSync(path.join(rootDir, 'src', 'App.jsx'), 'utf8');
+  assert.ok(appCode.includes('path="scholarships"') && appCode.includes('ScholarshipsPage'), 'App.jsx must mount /dashboard/scholarships');
+  assert.ok(fs.existsSync(path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx')), 'ScholarshipsPage.jsx must exist');
+  assert.ok(fs.existsSync(path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js')), 'assistanceRegistry.js must exist');
 });
 
 console.log('----------------------------------------------------');

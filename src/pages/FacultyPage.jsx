@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext';
 import CreateLoginModal from '../components/CreateLoginModal';
 import { normalizeEmail } from '../utils/email';
 import { getNextFacultyId, findFacultyByFacultyId, isFacultyIdViolation, duplicateFacultyIdMessage } from '../utils/facultyId';
+import { isFacultyAssignedInSy } from '../utils/teacherRoster';
 
 function IcoKey() {
   return (
@@ -188,7 +189,7 @@ const EMPTY_FORM = {
 
 /* ── Main Faculty Page ─────────────────────────────────── */
 export default function FacultyPage() {
-  const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
+  const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const navigate = useNavigate();
 
@@ -233,11 +234,9 @@ export default function FacultyPage() {
       if (facErr) {
         setDbNotice(facErr.message);
         setFaculty([]);
-      } else {
-        setFaculty(facData ?? []);
       }
 
-      // 2. Fetch Sections for advisory class lookup
+      // 2. Fetch Sections for advisory class lookup (scoped by selected S.Y.)
       let secQuery = supabase
         .from('sections')
         .select('id, grade_level, section_name, adviser_id, room_number')
@@ -248,6 +247,35 @@ export default function FacultyPage() {
       const { data: secData, error: secErr } = await secQuery;
       if (secErr) console.error('Error loading sections:', secErr);
       setSections(secData ?? []);
+
+      // 2b. Fetch Schedules for historical faculty assignment resolution
+      let sySchedules = [];
+      if (currentSy?.id) {
+        let schedQuery = supabase
+          .from('schedules')
+          .select('faculty_id, faculty_record_id, teacher, teacher_name');
+        schedQuery = currentSy?.year_label
+          ? schedQuery.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
+          : schedQuery.eq('school_year_id', currentSy.id);
+        const { data: schedData } = await schedQuery;
+        sySchedules = schedData ?? [];
+      }
+
+      // Apply historical S.Y. scoping after sections and schedules load
+      if (!facErr) {
+        let mappedFac = facData ?? [];
+        if (isHistoricalYear && currentSy?.id) {
+          const permanentExit = ['resigned', 'retired', 'terminated', 'transferred'];
+          mappedFac = mappedFac
+            .filter(f => isFacultyAssignedInSy(f, sySchedules, secData ?? []))
+            .map(f => {
+              const empLower = (f.employment_status || 'Active').toLowerCase();
+              if (permanentExit.includes(empLower)) return f;
+              return { ...f, is_archived: false, employment_status: 'Active' };
+            });
+        }
+        setFaculty(mappedFac);
+      }
 
       // 3. Fetch Subjects catalog for multi-select dropdown
       const { data: subData, error: subErr } = await supabase
@@ -262,7 +290,7 @@ export default function FacultyPage() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currentSy]);
+  }, [supabase, currentSy, isHistoricalYear]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
@@ -270,15 +298,19 @@ export default function FacultyPage() {
   }, [fetchData]);
 
   /* Stats calculation */
-  const totalActive   = faculty.filter(f => !f.is_archived && (f.employment_status ?? 'Active').toLowerCase() !== 'archived').length;
-  const principals    = faculty.filter(f => !f.is_archived && (f.position ?? '').toLowerCase().includes('principal')).length;
-  const deptHeads     = faculty.filter(f => !f.is_archived && (f.position ?? '').toLowerCase().includes('head')).length;
-  const advisers      = faculty.filter(f => !f.is_archived && ((f.role ?? '').toLowerCase() === 'adviser' || (f.role ?? '').toLowerCase() === 'both' || (f.position ?? '').toLowerCase().includes('adviser'))).length;
-  const archivedCount = faculty.filter(f => f.is_archived || (f.employment_status ?? '').toLowerCase() === 'archived').length;
+  const INACTIVE_FAC_STATUSES = ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'];
+  const isFacultyArchived = (f) =>
+    Boolean(f.is_archived) || INACTIVE_FAC_STATUSES.includes((f.employment_status ?? 'Active').toLowerCase());
+
+  const totalActive   = faculty.filter(f => !isFacultyArchived(f)).length;
+  const principals    = faculty.filter(f => !isFacultyArchived(f) && (f.position ?? '').toLowerCase().includes('principal')).length;
+  const deptHeads     = faculty.filter(f => !isFacultyArchived(f) && (f.position ?? '').toLowerCase().includes('head')).length;
+  const advisers      = faculty.filter(f => !isFacultyArchived(f) && ((f.role ?? '').toLowerCase() === 'adviser' || (f.role ?? '').toLowerCase() === 'both' || (f.position ?? '').toLowerCase().includes('adviser'))).length;
+  const archivedCount = faculty.filter(isFacultyArchived).length;
 
   /* Filtered Faculty List */
   const filteredFaculty = faculty.filter(f => {
-    const isArch = f.is_archived === true || (f.employment_status ?? '').toLowerCase() === 'archived';
+    const isArch = isFacultyArchived(f);
 
     // Status Tab filter
     if (statusTab === 'active' && isArch) return false;
@@ -308,6 +340,10 @@ export default function FacultyPage() {
 
   /* Open Add Modal */
   function openAdd() {
+    if (isHistoricalYear) {
+      alert(`Switch back to the Active School Year before adding faculty records.`);
+      return;
+    }
     setEditItem(null);
     setForm(EMPTY_FORM);
     setFacultyIdAuto(true);
@@ -320,6 +356,10 @@ export default function FacultyPage() {
 
   /* Open Edit Modal */
   function openEdit(item) {
+    if (isHistoricalYear) {
+      alert(`Switch back to the Active School Year before editing ${item.first_name} ${item.last_name}.`);
+      return;
+    }
     setEditItem(item);
     setFacultyIdAuto(false);
     setForm({
@@ -373,6 +413,10 @@ export default function FacultyPage() {
   /* Handle Save / Update Faculty */
   async function handleSave(e) {
     e.preventDefault();
+    if (isHistoricalYear) {
+      setFormError(`Cannot modify faculty records while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
     if (!form.first_name || !form.last_name || !form.position) {
       setFormError('First name, last name, and faculty position are required.');
       return;
@@ -531,6 +575,10 @@ export default function FacultyPage() {
 
   /* Open Archive / Restore Modal */
   function openArchiveModal(fac, shouldArchive) {
+    if (isHistoricalYear) {
+      alert('Switch back to the Active School Year before changing faculty archive status.');
+      return;
+    }
     setArchiveTarget({ faculty: fac, shouldArchive });
   }
 
@@ -630,10 +678,15 @@ export default function FacultyPage() {
             gap: '6px',
             boxShadow: '0 2px 6px rgba(139,0,0,0.15)',
           }}>
-            <span>{activeSchoolYear?.year_label ? `S.Y. ${activeSchoolYear.year_label}` : 'S.Y. 2025-2026'}</span>
-            {activeQuarter && (
+            <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : activeSchoolYear?.year_label ? `S.Y. ${activeSchoolYear.year_label}` : 'S.Y. 2025-2026'}</span>
+            {!isHistoricalYear && (selectedQuarter || activeQuarter) && (
               <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
-                {activeQuarter.quarter_name}
+                {(selectedQuarter || activeQuarter).quarter_name}
+              </span>
+            )}
+            {isHistoricalYear && (
+              <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
+                Archived
               </span>
             )}
           </div>
@@ -712,7 +765,7 @@ export default function FacultyPage() {
               <button className="btn btn-secondary btn-sm" onClick={exportCSV}>
                 <IcoExport /> Export CSV
               </button>
-              <button className="btn btn-primary btn-sm" onClick={openAdd}>
+              <button className="btn btn-primary btn-sm" disabled={isHistoricalYear} onClick={openAdd}>
                 <IcoAdd /> Register Faculty Member
               </button>
             </div>
@@ -800,7 +853,7 @@ export default function FacultyPage() {
                   <tr><td colSpan={8} className="empty-message">No faculty members found matching the filters.</td></tr>
                 ) : (
                   filteredFaculty.map(f => {
-                    const isArch = f.is_archived === true || (f.employment_status ?? '').toLowerCase() === 'archived';
+                    const isArch = isFacultyArchived(f);
                     const isPrincipal = (f.position ?? '').toLowerCase().includes('principal');
                     const isDeptHead = (f.position ?? '').toLowerCase().includes('head');
                     const isCoverageAuth = Boolean(f.coverage_authorized) || (f.position ?? '').toLowerCase().includes('coverage') || (f.position ?? '').toLowerCase().includes('coordinator') || (f.role ?? '').toLowerCase() === 'administrator';
@@ -875,25 +928,29 @@ export default function FacultyPage() {
                             >
                               <IcoCalendar />
                             </button>
-                            <button className="btn btn-secondary btn-sm" onClick={() => openEdit(f)} title="Edit Record">
-                              <IcoEdit />
-                            </button>
-                            <button
-                              className="btn btn-secondary btn-sm"
-                              disabled={isArch}
-                              style={isArch ? { opacity: 0.45, cursor: 'not-allowed' } : {}}
-                              onClick={() => setLoginTarget({
-                                name: `${f.first_name} ${f.last_name}`,
-                                email: f.email,
-                                role: f.role || 'Teacher',
-                                id: f.faculty_record_id,
-                                type: 'faculty',
-                              })}
-                              title={isArch ? 'Restore active faculty before creating portal login' : 'Create Portal Login'}
-                            >
-                              <IcoKey />
-                            </button>
-                            {isArch ? (
+                            {!isHistoricalYear && (
+                              <button className="btn btn-secondary btn-sm" onClick={() => openEdit(f)} title="Edit Record">
+                                <IcoEdit />
+                              </button>
+                            )}
+                            {!isHistoricalYear && (
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                disabled={isArch}
+                                style={isArch ? { opacity: 0.45, cursor: 'not-allowed' } : {}}
+                                onClick={() => setLoginTarget({
+                                  name: `${f.first_name} ${f.last_name}`,
+                                  email: f.email,
+                                  role: f.role || 'Teacher',
+                                  id: f.faculty_record_id,
+                                  type: 'faculty',
+                                })}
+                                title={isArch ? 'Restore active faculty before creating portal login' : 'Create Portal Login'}
+                              >
+                                <IcoKey />
+                              </button>
+                            )}
+                            {!isHistoricalYear && (isArch ? (
                               <button className="btn btn-secondary btn-sm" onClick={() => openArchiveModal(f, false)} title="Restore Faculty">
                                 <IcoRestore />
                               </button>
@@ -901,10 +958,12 @@ export default function FacultyPage() {
                               <button className="btn btn-secondary btn-sm" onClick={() => openArchiveModal(f, true)} title="Archive Record">
                                 <IcoArchive />
                               </button>
+                            ))}
+                            {!isHistoricalYear && (
+                              <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(f)} title="Delete Record">
+                                <IcoTrash />
+                              </button>
                             )}
-                            <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(f)} title="Delete Record">
-                              <IcoTrash />
-                            </button>
                           </div>
                         </td>
                       </tr>
@@ -960,7 +1019,7 @@ export default function FacultyPage() {
               >
                 <IcoCalendar /> View Schedules
               </button>
-              {!(viewFaculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes((viewFaculty.employment_status || '').toLowerCase())) && (
+              {!isHistoricalYear && !(viewFaculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes((viewFaculty.employment_status || '').toLowerCase())) && (
                 <button
                   className="btn btn-secondary"
                   onClick={() => {
@@ -977,9 +1036,11 @@ export default function FacultyPage() {
                   <IcoKey /> Create Portal Login
                 </button>
               )}
-              <button className="btn btn-primary" onClick={() => { const target = viewFaculty; setViewFaculty(null); openEdit(target); }}>
-                <IcoEdit /> Edit Profile
-              </button>
+              {!isHistoricalYear && (
+                <button className="btn btn-primary" onClick={() => { const target = viewFaculty; setViewFaculty(null); openEdit(target); }}>
+                  <IcoEdit /> Edit Profile
+                </button>
+              )}
             </div>
           </div>
         </div>

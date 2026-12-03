@@ -3,6 +3,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
+import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 
 function IcoGrades() {
   return (
@@ -18,12 +19,13 @@ const DEFAULT_QUARTERS = ['1Q', '2Q', '3Q', '4Q'];
 const DEFAULT_Q_LABELS = { '1Q': '1st Quarter', '2Q': '2nd Quarter', '3Q': '3rd Quarter', '4Q': '4th Quarter' };
 
 export default function StudentGradesPage() {
-  const { supabase, profile, activePolicy, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
+  const { supabase, profile, activePolicy, selectedSchoolYear, activeSchoolYear, activeQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
   const [grades, setGrades]         = useState([]);
   const [dbSubjects, setDbSubjects] = useState([]);
   const [strandCode, setStrandCode] = useState(null);
+  const [sySnapshot, setSySnapshot] = useState(null);
   const [financialHold, setFinancialHold] = useState({ isOverdue: false, overdueAmount: 0, balance: 0 });
   const [loading, setLoading]       = useState(false);
   const [quarter, setQuarter]       = useState('1Q');
@@ -47,19 +49,13 @@ export default function StudentGradesPage() {
           gQuery = gQuery.eq('school_year', currentSy.year_label);
         }
 
-        const [{ data: gData }, { data: sData }, { data: strData }, { data: finRows }, { data: schList }, feesData] = await Promise.all([
+        const [{ data: gData }, { data: sData }, snap, { data: finRows }, { data: schList }, feesData] = await Promise.all([
           gQuery,
           supabase
             .from('subjects')
             .select('subject_name, grade_level, strand_id, status')
             .eq('status', 'Active'),
-          profile.current_strand_id
-            ? supabase
-                .from('shs_strands')
-                .select('strand_code')
-                .eq('id', profile.current_strand_id)
-                .maybeSingle()
-            : Promise.resolve({ data: null }),
+          fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear }),
           supabase
             .from('student_finances')
             .select('*')
@@ -75,16 +71,17 @@ export default function StudentGradesPage() {
           (finRows ?? []).find(
             f => (currentSy?.id && f.school_year_id === currentSy.id) || (currentSy?.year_label && f.school_year === currentSy.year_label)
           ) ||
-          (finRows ?? []).find(f => !f.school_year_id && !f.school_year) ||
+          (!isHistoricalYear ? (finRows ?? []).find(f => !f.school_year_id && !f.school_year) : null) ||
           null;
-        const priSchId = finRow ? finRow.scholarship_id : profile.scholarship_id;
-        const secSchId = finRow ? finRow.secondary_scholarship_id : profile.secondary_scholarship_id;
+        const priSchId = finRow ? finRow.scholarship_id : snap.scholarshipId;
+        const secSchId = finRow ? finRow.secondary_scholarship_id : snap.secondaryScholarshipId;
         const priSch = (schList ?? []).find(s => String(s.id) === String(priSchId)) || null;
         const secSch = (schList ?? []).find(s => String(s.id) === String(secSchId)) || null;
 
-        let effectiveFees = getBaseFees(profile.grade_level, feesData);
+        const effectiveGrade = snap.gradeLevel ?? (gData?.[0]?.grade_level ?? null);
+        let effectiveFees = getBaseFees(effectiveGrade, feesData);
         let effectiveFinRow = finRow;
-        if (!finRow && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
+        if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
           const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
           effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
           effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
@@ -120,9 +117,10 @@ export default function StudentGradesPage() {
         }
 
         if (!ignore) {
+          setSySnapshot(snap);
           setGrades(gData ?? []);
           setDbSubjects(sData ?? []);
-          setStrandCode(strData?.strand_code ?? null);
+          setStrandCode(snap.strandCode ?? null);
         }
       } catch (err) {
         console.error('Error fetching grades and subjects:', err);
@@ -132,14 +130,15 @@ export default function StudentGradesPage() {
     }
     fetch();
     return () => { ignore = true; };
-  }, [supabase, profile, currentSy, activeQuarter]);
+  }, [supabase, profile, currentSy, activeQuarter, isHistoricalYear]);
 
   // Derive complete subject list strictly ordered by DepEd curriculum
-  const studentGrade = profile?.grade_level ? Number(profile.grade_level) : null;
+  const effectiveGrade = sySnapshot?.gradeLevel ?? (isHistoricalYear ? (grades[0]?.grade_level ?? null) : profile?.grade_level);
+  const studentGrade = effectiveGrade ? Number(effectiveGrade) : null;
   const subjects = buildStudentSubjectList({
     gradeLevel: studentGrade,
-    strandCode: strandCode || profile?.strand_code,
-    strandId: profile?.current_strand_id || null,
+    strandCode: strandCode || (!isHistoricalYear ? profile?.strand_code : null),
+    strandId: sySnapshot?.strandId || (!isHistoricalYear ? profile?.current_strand_id : null) || null,
     dbSubjects,
     grades,
   });

@@ -218,6 +218,9 @@ export default function TranscriptsPage() {
       }
       return s;
     }).filter(s => {
+      if (currentSy?.id && !enrByStu.has(s.student_record_id)) {
+        return false;
+      }
       if (isHistoricalYear) {
         return enrByStu.has(s.student_record_id);
       }

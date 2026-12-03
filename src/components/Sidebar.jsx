@@ -84,6 +84,15 @@ function IconFinance() {
   );
 }
 
+function IconScholarships() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="8" r="6" />
+      <path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11" />
+    </svg>
+  );
+}
+
 function IconSettings() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -110,13 +119,16 @@ const NAV_ITEMS = [
   { label: 'Faculty Records',   path: '/dashboard/faculty',     Icon: IconFaculty     },
   { label: 'Subjects',          path: '/dashboard/subjects',    Icon: IconSubjects   },
   { label: 'Teacher Schedules', path: '/dashboard/schedules',   Icon: IconSchedules   },
-  { label: 'Transcripts',       path: '/dashboard/transcripts', Icon: IconTranscripts },
-  { label: 'Finance',           path: '/dashboard/finance',     Icon: IconFinance     },
-  { label: 'Settings',          path: '/dashboard/settings',    Icon: IconSettings    },
+  { label: 'Transcripts',           path: '/dashboard/transcripts',  Icon: IconTranscripts  },
+  { label: 'Finance',               path: '/dashboard/finance',      Icon: IconFinance      },
+  { label: 'Scholarships & Grants', path: '/dashboard/scholarships', Icon: IconScholarships },
+  { label: 'Settings',              path: '/dashboard/settings',     Icon: IconSettings     },
 ];
 
 export default function Sidebar({ isOpen = false, onClose }) {
-  const { logout } = useAuth();
+  const { logout, profile } = useAuth();
+  const adminName = profile?.full_name || profile?.username || 'System Administrator';
+  const adminRole = profile?.account_type || 'Administrator';
 
   return (
     <aside className={`sidebar ${isOpen ? 'active' : ''}`}>
@@ -169,8 +181,8 @@ export default function Sidebar({ isOpen = false, onClose }) {
       {/* Footer */}
       <div className="sidebar-footer">
         <div className="user-info">
-          <div className="user-name">System Administrator</div>
-          <div className="user-role">Administrator</div>
+          <div className="user-name">{adminName}</div>
+          <div className="user-role">{adminRole}</div>
         </div>
         <button className="logout-btn-sidebar" onClick={logout}>
           <IconLogout /> Logout

@@ -2,6 +2,7 @@ import { useEffect, useState, useMemo } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { cleanSectionName } from '../../utils/formatters';
 import { parseScheduleDays, scheduleIncludesDay, formatDaysShort } from '../../utils/scheduleDays';
+import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 
 /* ── SVG Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoCalendar() {
@@ -80,39 +81,50 @@ function fmt(t) {
 }
 
 export default function StudentSchedulesPage() {
-  const { supabase, profile, activeSchoolYear, selectedSchoolYear } = useAuth();
+  const { supabase, profile, activeSchoolYear, selectedSchoolYear, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
 
   const [schedules, setSchedules] = useState([]);
+  const [sySnapshot, setSySnapshot] = useState(null);
   const [loading, setLoading]     = useState(false);
   const [viewMode, setViewMode]   = useState('grid'); // 'grid' (columns) | 'table'
 
   useEffect(() => {
-    if (!profile?.grade_level) return;
+    if (!profile?.student_record_id && !profile?.grade_level) return;
     let ignore = false;
     async function fetch() {
       setLoading(true);
+      const snap = await fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear });
+      if (ignore) return;
+      setSySnapshot(snap);
+
+      if (!snap.gradeLevel) {
+        setSchedules([]);
+        setLoading(false);
+        return;
+      }
+
       const { data } = await supabase
         .from('schedules')
         .select('*')
-        .eq('grade_level', profile.grade_level)
+        .eq('grade_level', snap.gradeLevel)
         .order('day_of_week')
         .order('time_start');
 
       // Isolate to selected/active school year (preserving legacy null-SY schedules only when unset)
       let filtered = (data ?? []).filter(s =>
         !currentSy ||
-        (!s.school_year_id && !s.school_year) ||
+        (!s.school_year_id && !s.school_year && !isHistoricalYear) ||
         (currentSy?.id && s.school_year_id && String(s.school_year_id) === String(currentSy.id)) ||
         (currentSy?.year_label && s.school_year === currentSy.year_label)
       );
 
       // Strictly show schedules for the student's own assigned section + grade-wide classes
-      if (profile.section_name) {
-        const studentSec = cleanSectionName(profile.section_name, profile.grade_level).toLowerCase().trim();
+      if (snap.sectionName) {
+        const studentSec = cleanSectionName(snap.sectionName, snap.gradeLevel).toLowerCase().trim();
         filtered = filtered.filter(s => {
           if (!s.section_name) return true; // Grade-wide class
-          const sec = cleanSectionName(s.section_name, profile.grade_level).toLowerCase().trim();
+          const sec = cleanSectionName(s.section_name, snap.gradeLevel).toLowerCase().trim();
           return sec === studentSec;
         });
       } else {
@@ -126,7 +138,7 @@ export default function StudentSchedulesPage() {
     }
     fetch();
     return () => { ignore = true; };
-  }, [supabase, profile, currentSy]);
+  }, [supabase, profile, currentSy, isHistoricalYear]);
 
   const byDay = useMemo(() => {
     return DAYS.reduce((acc, d) => {
@@ -193,7 +205,7 @@ export default function StudentSchedulesPage() {
             <div className="stat-icon"><IcoRoom /></div>
             <div className="stat-info">
               <div className="stat-number">
-                {profile?.section_name || `Grade ${profile?.grade_level || '—'}`}
+                {sySnapshot?.sectionName || (sySnapshot?.gradeLevel ? `Grade ${sySnapshot.gradeLevel}` : 'Not Enrolled')}
               </div>
               <div className="stat-label">
                 {currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'Current Academic Year'}
@@ -206,7 +218,7 @@ export default function StudentSchedulesPage() {
           <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
             <h2 className="card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <IcoCalendar />
-              Grade {profile?.grade_level ?? '—'} {profile?.section_name ? `(${profile.section_name})` : ''} — Weekly Timetable
+              {sySnapshot?.gradeLevel ? `Grade ${sySnapshot.gradeLevel}` : 'No Enrollment'} {sySnapshot?.sectionName ? `(${sySnapshot.sectionName})` : ''} — Weekly Timetable
               {currentSy?.year_label && (
                 <span style={{
                   fontSize: '12px',

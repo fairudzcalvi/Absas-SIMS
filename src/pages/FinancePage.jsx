@@ -8,6 +8,7 @@ import {
   calculateProratedTuition,
   getRemainingSchoolMonths,
   calculateMonthlyInstallment,
+  resolveAutoSiblingEligibility,
 } from '../utils/financeRules';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
@@ -220,8 +221,10 @@ export default function FinancePage() {
   const [loading, setLoading]           = useState(true);
   const [dbNotice, setDbNotice]         = useState('');
 
-  // Filters
-  const [schoolYearFilter, setSchoolYearFilter] = useState('');
+  // Filters (tie local S.Y. override to current sidebar S.Y. so sidebar changes always take effect)
+  const [syFilterState, setSyFilterState] = useState({ baseId: '', value: '' });
+  const schoolYearFilter = syFilterState.baseId === (currentSy?.id || '') ? syFilterState.value : '';
+  const setSchoolYearFilter = (val) => setSyFilterState({ baseId: currentSy?.id || '', value: val });
   const [gradeFilter, setGradeFilter]           = useState('');
   const [sectionFilter, setSectionFilter]       = useState('');
   const [studentFilter, setStudentFilter]       = useState('');
@@ -386,6 +389,14 @@ export default function FinancePage() {
   const isViewingActiveSy = !activeSchoolYear?.id || !effectiveSy?.id || String(effectiveSy.id) === String(activeSchoolYear.id);
   const isReadOnlySy = Boolean(isHistoricalYear || !isViewingActiveSy);
 
+  const siblingPool = students.filter(s => {
+    const st = (s.status || 'Active').toLowerCase();
+    const hasFinOrEnr =
+      finances.some(f => f.student_record_id === s.student_record_id) ||
+      enrollments.some(e => e.student_record_id === s.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status));
+    return hasFinOrEnr || (!s.is_archived && !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes(st));
+  });
+
   const pickActiveEnrollment = (stuId) => {
     const matches = enrollments.filter(e => e.student_record_id === stuId);
     const activeEnr = matches.find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status)) || null;
@@ -478,7 +489,18 @@ export default function FinancePage() {
       status = 'Partial';
     }
 
-    const inSelectedSy = (isViewingActiveSy && !droppedOnly) || Boolean(enrRow) || Boolean(fin);
+    const hasSelectedSy = Boolean(effectiveSy?.id || effectiveSy?.year_label);
+    const inSelectedSy = hasSelectedSy
+      ? (Boolean(enrRow) || Boolean(fin))
+      : !droppedOnly;
+
+    const siblingInfo = resolveAutoSiblingEligibility({
+      targetStudent: student,
+      allStudents: siblingPool,
+      scholarships,
+      primaryGrantId: schId,
+      secondaryGrantId: secSchId,
+    });
 
     return {
       student,
@@ -506,6 +528,7 @@ export default function FinancePage() {
       secondaryScholarship: secSch,
       strand: str,
       inSelectedSy,
+      siblingInfo,
     };
   });
 
@@ -1550,7 +1573,7 @@ export default function FinancePage() {
                         {formatGradeSection(acc.gradeLevel, acc.sectionName)} {acc.strand ? `(${acc.strand.strand_code})` : ''}
                       </td>
                       <td>
-                        {acc.scholarship || acc.secondaryScholarship ? (
+                        {acc.scholarship || acc.secondaryScholarship || (acc.siblingInfo?.eligible && !acc.siblingInfo?.alreadyHasSibling) ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
                             {acc.scholarship && (
                               <span style={styles.badgeScholarship}>
@@ -1561,6 +1584,25 @@ export default function FinancePage() {
                               <span style={{ ...styles.badgeScholarship, background: '#e0f2fe', color: '#0369a1' }}>
                                 + {acc.secondaryScholarship.code} ({acc.secondaryScholarship.discount_type === 'percentage' ? `${acc.secondaryScholarship.discount_value}%` : `₱${acc.secondaryScholarship.discount_value}`})
                               </span>
+                            )}
+                            {acc.siblingInfo?.eligible && !acc.siblingInfo?.alreadyHasSibling && (
+                              <button
+                                type="button"
+                                onClick={() => !isReadOnlySy && openAssessModal(acc)}
+                                title={`Detected sibling(s): ${acc.siblingInfo.matchedSiblings.map(s => `${s.first_name} ${s.last_name}`).join(', ')}`}
+                                style={{
+                                  border: '1px solid #86efac',
+                                  background: '#f0fdf4',
+                                  color: '#15803d',
+                                  fontSize: '10.5px',
+                                  fontWeight: '700',
+                                  padding: '2px 7px',
+                                  borderRadius: '4px',
+                                  cursor: isReadOnlySy ? 'default' : 'pointer',
+                                }}
+                              >
+                                Sibling Eligible (10%)
+                              </button>
                             )}
                           </div>
                         ) : (
@@ -2901,6 +2943,51 @@ export default function FinancePage() {
                     </select>
                   </div>
                 </div>
+
+                {(() => {
+                  const modalSibInfo = resolveAutoSiblingEligibility({
+                    targetStudent: assessAccount.student,
+                    allStudents: siblingPool,
+                    scholarships,
+                    primaryGrantId: assessForm.scholarship_id,
+                    secondaryGrantId: assessForm.secondary_scholarship_id,
+                  });
+                  if (modalSibInfo.matchedSiblings.length === 0) return null;
+                  return (
+                    <div style={{ marginTop: '10px', marginBottom: '4px', padding: '10px 12px', borderRadius: '6px', background: '#f0fdf4', border: '1px solid #bbf7d0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: '12px', color: '#166534' }}>
+                        <strong>Matched Sibling(s):</strong>{' '}
+                        {modalSibInfo.matchedSiblings.map(s => `${s.first_name} ${s.last_name} (Gr. ${s.grade_level || '-'})`).join(', ')}
+                        <div style={{ marginTop: '2px' }}>
+                          {modalSibInfo.alreadyHasSibling
+                            ? '10% Sibling Discount is selected for this student.'
+                            : modalSibInfo.hasFullWaiver
+                              ? 'Skipped by policy: 100% tuition waiver is already selected.'
+                              : modalSibInfo.eligible
+                                ? 'Eligible for 10% Sibling Discount under school rules.'
+                                : 'No active Sibling Discount program configured in Scholarships.'}
+                        </div>
+                      </div>
+                      {modalSibInfo.eligible && !modalSibInfo.alreadyHasSibling && modalSibInfo.siblingGrant && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ borderColor: '#15803d', color: '#15803d', background: '#fff' }}
+                          onClick={() => {
+                            const gId = String(modalSibInfo.siblingGrant.id);
+                            setAssessForm(f => ({
+                              ...f,
+                              secondary_scholarship_id: !f.secondary_scholarship_id || f.scholarship_id ? gId : f.secondary_scholarship_id,
+                              scholarship_id: f.secondary_scholarship_id && !f.scholarship_id ? gId : f.scholarship_id,
+                            }));
+                          }}
+                        >
+                          Apply 10% Sibling Discount
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Live Assessment & Stacked Discount Preview */}
                 {(() => {

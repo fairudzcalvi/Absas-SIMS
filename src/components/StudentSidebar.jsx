@@ -1,5 +1,6 @@
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import SchoolYearSelector from './SchoolYearSelector';
 import logo from '../assets/logo.png';
 
 const NAV = [
@@ -56,7 +57,7 @@ function IcoLogout() {
 }
 
 export default function StudentSidebar({ isOpen = false, onClose }) {
-  const { profile, logout, activeSchoolYear, activeQuarter } = useAuth();
+  const { profile, logout } = useAuth();
   const name = profile ? `${profile.first_name ?? ''} ${profile.last_name ?? ''}`.trim() : 'Student';
 
   return (
@@ -68,23 +69,8 @@ export default function StudentSidebar({ isOpen = false, onClose }) {
           </div>
           <div className="sidebar-header-text">
             <h2>ABSAS-SIMS</h2>
-            <div style={{
-              marginTop: '4px',
-              fontSize: '12px',
-              fontWeight: '600',
-              color: '#FFD700',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              flexWrap: 'wrap',
-            }}>
-              <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#4ade80', display: 'inline-block' }}></span>
-              <span>{activeSchoolYear?.year_label ? `S.Y. ${activeSchoolYear.year_label}` : 'S.Y. 2025-2026'}</span>
-              {activeQuarter && (
-                <span style={{ fontSize: '11px', color: 'rgba(255, 255, 255, 0.8)', fontWeight: '500' }}>
-                  • {activeQuarter.quarter_name}
-                </span>
-              )}
+            <div style={{ marginTop: '6px' }}>
+              <SchoolYearSelector />
             </div>
           </div>
           {onClose && (

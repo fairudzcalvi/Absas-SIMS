@@ -64,6 +64,21 @@ export function scheduleMatchesTeacherProfile(scheduleRow, profile) {
   );
 }
 
+/** True if a faculty member has an active advisory section or teaching schedule in a school year. */
+export function isFacultyAssignedInSy(fac, sySchedules = [], sySections = []) {
+  if (!fac) return false;
+  const recId = fac.faculty_record_id != null ? String(fac.faculty_record_id).trim() : '';
+  const facCode = (fac.faculty_id || '').toLowerCase().trim();
+
+  const matchesSection = (sySections ?? []).some(sec => {
+    const adv = sec?.adviser_id != null ? String(sec.adviser_id).trim() : '';
+    return Boolean(adv) && ((recId && adv === recId) || (facCode && adv.toLowerCase() === facCode));
+  });
+  if (matchesSection) return true;
+
+  return (sySchedules ?? []).some(s => scheduleMatchesTeacherProfile(s, fac));
+}
+
 /** Fetch schedules assigned to the logged-in teacher for the selected school year. */
 export async function fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear = false) {
   if (!profile) return [];
@@ -261,8 +276,8 @@ export async function fetchScopedStudents({
     }
   }
 
-  // In active S.Y., also include active students created outside Enrollment Intake (not dropped/transferred)
-  if (!isHistoricalYear) {
+  // Fallback only when no active school_years row exists in the database
+  if (!currentSy?.id && !isHistoricalYear) {
     let stuQuery = supabase
       .from('students')
       .select('student_record_id, student_id, lrn_id, first_name, middle_name, last_name, grade_level, section_name, status, is_archived')
@@ -318,4 +333,83 @@ export async function fetchScopedStudents({
       if (sDiff !== 0) return sDiff;
       return String(a.last_name || '').localeCompare(String(b.last_name || ''));
     });
+}
+
+/**
+ * Resolve a student's academic snapshot (grade level, section, strand, grants) for a specific S.Y.,
+ * reading from enrollments + sections so historical school years reflect past grade/section records.
+ */
+export async function fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear = false } = {}) {
+  const fallback = {
+    enrolled: !isHistoricalYear && !profile?.is_archived,
+    gradeLevel: isHistoricalYear ? null : (profile?.grade_level ?? null),
+    sectionId: isHistoricalYear ? '' : (profile?.current_section_id ?? ''),
+    sectionName: isHistoricalYear ? '' : (profile?.section_name ?? ''),
+    strandId: isHistoricalYear ? '' : (profile?.current_strand_id ?? ''),
+    strandCode: null,
+    scholarshipId: isHistoricalYear ? '' : (profile?.scholarship_id ?? ''),
+    secondaryScholarshipId: isHistoricalYear ? '' : (profile?.secondary_scholarship_id ?? ''),
+    enrollmentType: profile?.student_type || 'Continuing',
+    enrollmentStatus: isHistoricalYear ? 'Not Enrolled' : (profile?.status || 'Active'),
+  };
+
+  if (!supabase || !profile?.student_record_id || !currentSy?.id) {
+    if (fallback.strandId && supabase) {
+      const { data: stRow } = await supabase
+        .from('shs_strands')
+        .select('strand_code')
+        .eq('id', fallback.strandId)
+        .maybeSingle();
+      fallback.strandCode = stRow?.strand_code ?? null;
+    }
+    return fallback;
+  }
+
+  const { data: enrRows } = await supabase
+    .from('enrollments')
+    .select('id, grade_level, section_id, strand_id, scholarship_id, secondary_scholarship_id, enrollment_type, enrollment_status, created_at')
+    .eq('student_record_id', profile.student_record_id)
+    .eq('school_year_id', currentSy.id)
+    .order('created_at', { ascending: false });
+
+  const enr = (enrRows ?? []).find(e => !['Dropped', 'Transferred Out'].includes(e.enrollment_status))
+    || (enrRows ?? [])[0]
+    || null;
+
+  if (!enr) {
+    if (fallback.strandId) {
+      const { data: stRow } = await supabase
+        .from('shs_strands')
+        .select('strand_code')
+        .eq('id', fallback.strandId)
+        .maybeSingle();
+      fallback.strandCode = stRow?.strand_code ?? null;
+    }
+    return fallback;
+  }
+
+  const effectiveSectionId = enr.section_id || (!isHistoricalYear ? profile.current_section_id : '') || '';
+  const effectiveStrandId = enr.strand_id || (!isHistoricalYear ? profile.current_strand_id : '') || '';
+
+  const [secRes, strandRes] = await Promise.all([
+    effectiveSectionId
+      ? supabase.from('sections').select('id, section_name').eq('id', effectiveSectionId).maybeSingle()
+      : Promise.resolve({ data: null }),
+    effectiveStrandId
+      ? supabase.from('shs_strands').select('strand_code').eq('id', effectiveStrandId).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  return {
+    enrolled: !['Dropped', 'Transferred Out'].includes(enr.enrollment_status),
+    gradeLevel: enr.grade_level ?? fallback.gradeLevel,
+    sectionId: effectiveSectionId,
+    sectionName: secRes.data?.section_name || (!isHistoricalYear ? profile.section_name : '') || '',
+    strandId: effectiveStrandId,
+    strandCode: strandRes.data?.strand_code ?? null,
+    scholarshipId: enr.scholarship_id || (!isHistoricalYear ? profile.scholarship_id : '') || '',
+    secondaryScholarshipId: enr.secondary_scholarship_id || (!isHistoricalYear ? profile.secondary_scholarship_id : '') || '',
+    enrollmentType: enr.enrollment_type || profile.student_type || 'Continuing',
+    enrollmentStatus: enr.enrollment_status || 'Enrolled',
+  };
 }

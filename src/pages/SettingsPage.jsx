@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { fetchFeeMatrix, saveFeeMatrix, DEFAULT_FEES } from '../utils/feeMatrix';
 import { cleanSectionName } from '../utils/formatters';
+import { isFacultyAssignedInSy } from '../utils/teacherRoster';
 
 /* ── Icons ─────────────────────────────────────────────── */
 function IcoSettings() {
@@ -342,15 +343,29 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState(null);
 
-  // New School Year Modal
+  // New / Edit School Year Modal
   const [syModal, setSyModal] = useState(false);
+  const [editingSy, setEditingSy] = useState(null);
   const [newSyLabel, setNewSyLabel] = useState('');
   const [newSyStart, setNewSyStart] = useState('');
   const [newSyEnd, setNewSyEnd] = useState('');
-  const [newSySemesters, setNewSySemesters] = useState(2); // 0, 1, 2, or 3
-  const [newSyQuarters, setNewSyQuarters] = useState(4);   // 2, 3, or 4
+  const [newSySemesters, setNewSySemesters] = useState('2'); // 1..6
+  const [newSyQuarters, setNewSyQuarters] = useState('4');   // 1..8
+  const [syActivateAfterSave, setSyActivateAfterSave] = useState(false);
   const [syFormError, setSyFormError] = useState('');
   const [sySaving, setSySaving] = useState(false);
+
+  function openSyModal(sy = null) {
+    setEditingSy(sy);
+    setNewSyLabel(sy?.year_label ?? '');
+    setNewSyStart(sy?.start_date ?? '');
+    setNewSyEnd(sy?.end_date ?? '');
+    setNewSySemesters(String(sy?.semester_count ?? 2));
+    setNewSyQuarters(String(sy?.quarter_count ?? 4));
+    setSyActivateAfterSave(false);
+    setSyFormError('');
+    setSyModal(true);
+  }
 
   // Edit Academic Structure Modal (Supports fully dynamic numeric values & custom period naming)
   const [structureModal, setStructureModal] = useState(false);
@@ -379,6 +394,8 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
   const [newStrand, setNewStrand] = useState({ strand_code: '', strand_name: '', track_type: 'Academic Track', description: '' });
   const [strandFormError, setStrandFormError] = useState('');
   const [strandSaving, setStrandSaving] = useState(false);
+  const [switchingSyId, setSwitchingSyId] = useState(null);
+  const [sySwitchNotice, setSySwitchNotice] = useState('');
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -412,24 +429,144 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
     fetchData();
   }, [fetchData]);
 
-  async function handleSetActiveSY(syId) {
+  async function batchUpdateStatus(table, idColumn, ids, payload) {
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      const { error } = await supabase.from(table).update(payload).in(idColumn, chunk);
+      if (error) return error;
+    }
+    return null;
+  }
+
+  async function handleSetActiveSY(syId, targetSyOverride = null) {
     const prevActive = years.find(sy => sy.is_active);
-    const { error: deactErr } = await supabase.from('school_years').update({ is_active: false }).neq('id', syId);
-    if (deactErr) {
-      alert(`Failed to update active school year: ${deactErr.message}`);
-      return;
-    }
-    const { error: actErr } = await supabase.from('school_years').update({ is_active: true }).eq('id', syId);
-    if (actErr) {
-      if (prevActive?.id) {
-        await supabase.from('school_years').update({ is_active: true }).eq('id', prevActive.id);
+    const targetSy = targetSyOverride || years.find(sy => String(sy.id) === String(syId));
+    if (prevActive?.id && String(prevActive.id) === String(syId)) return;
+
+    setSwitchingSyId(syId);
+    setSySwitchNotice('');
+
+    try {
+      const { error: deactErr } = await supabase.from('school_years').update({ is_active: false }).neq('id', syId);
+      if (deactErr) {
+        alert(`Failed to update active school year: ${deactErr.message}`);
+        return;
       }
-      alert(`Failed to activate school year: ${actErr.message}`);
-      fetchData();
-      return;
+      const { error: actErr } = await supabase.from('school_years').update({ is_active: true }).eq('id', syId);
+      if (actErr) {
+        if (prevActive?.id) {
+          await supabase.from('school_years').update({ is_active: true }).eq('id', prevActive.id);
+        }
+        alert(`Failed to activate school year: ${actErr.message}`);
+        await fetchData();
+        return;
+      }
+
+      // Transition Students & Faculty so prior-year records move to Archived until enrolled/restored in the new active S.Y.
+      const [enrRes, stuRes, schedRes, secRes, facRes] = await Promise.all([
+        supabase
+          .from('enrollments')
+          .select('student_record_id, enrollment_status, created_at')
+          .eq('school_year_id', syId)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('students')
+          .select('student_record_id, status, is_archived'),
+        targetSy?.year_label
+          ? supabase
+              .from('schedules')
+              .select('faculty_id, faculty_record_id, teacher, teacher_name')
+              .or(`school_year_id.eq.${syId},school_year.eq.${targetSy.year_label}`)
+          : supabase
+              .from('schedules')
+              .select('faculty_id, faculty_record_id, teacher, teacher_name')
+              .eq('school_year_id', syId),
+        supabase
+          .from('sections')
+          .select('adviser_id')
+          .eq('school_year_id', syId),
+        supabase
+          .from('faculty')
+          .select('faculty_record_id, faculty_id, email, first_name, last_name, employment_status, is_archived'),
+      ]);
+
+      const latestEnr = new Map();
+      for (const e of enrRes.data ?? []) {
+        if (!e.student_record_id || latestEnr.has(e.student_record_id)) continue;
+        latestEnr.set(e.student_record_id, e);
+      }
+      const activeTargetStuIds = new Set();
+      for (const [stuId, e] of latestEnr.entries()) {
+        if (!['Dropped', 'Transferred Out', 'Graduated'].includes(e.enrollment_status)) {
+          activeTargetStuIds.add(stuId);
+        }
+      }
+
+      const stuToArchive = [];
+      const stuToActivate = [];
+      for (const s of stuRes.data ?? []) {
+        const stLower = (s.status || 'Active').toLowerCase();
+        if (stLower === 'graduated') continue;
+        const inTargetSy = activeTargetStuIds.has(s.student_record_id);
+        if (inTargetSy) {
+          if (s.is_archived || stLower === 'archived') {
+            stuToActivate.push(s.student_record_id);
+          }
+        } else if (!s.is_archived || stLower !== 'archived') {
+          stuToArchive.push(s.student_record_id);
+        }
+      }
+
+      const sySchedules = schedRes.data ?? [];
+      const sySections = secRes.data ?? [];
+      const permanentFacExit = ['resigned', 'retired', 'terminated', 'transferred'];
+      const facToArchive = [];
+      const facToActivate = [];
+      for (const f of facRes.data ?? []) {
+        const empLower = (f.employment_status || 'Active').toLowerCase();
+        if (permanentFacExit.includes(empLower)) continue;
+        const assignedInTarget = isFacultyAssignedInSy(f, sySchedules, sySections);
+        if (assignedInTarget) {
+          if (f.is_archived || empLower === 'archived') {
+            facToActivate.push(f.faculty_record_id);
+          }
+        } else if (!f.is_archived || empLower !== 'archived') {
+          facToArchive.push(f.faculty_record_id);
+        }
+      }
+
+      const transitionErrors = [];
+      if (stuToArchive.length > 0) {
+        const err = await batchUpdateStatus('students', 'student_record_id', stuToArchive, { is_archived: true, status: 'Archived' });
+        if (err) transitionErrors.push(`Students archive: ${err.message}`);
+      }
+      if (stuToActivate.length > 0) {
+        const err = await batchUpdateStatus('students', 'student_record_id', stuToActivate, { is_archived: false, status: 'Active' });
+        if (err) transitionErrors.push(`Students restore: ${err.message}`);
+      }
+      if (facToArchive.length > 0) {
+        const err = await batchUpdateStatus('faculty', 'faculty_record_id', facToArchive, { is_archived: true, employment_status: 'Archived' });
+        if (err) transitionErrors.push(`Faculty archive: ${err.message}`);
+      }
+      if (facToActivate.length > 0) {
+        const err = await batchUpdateStatus('faculty', 'faculty_record_id', facToActivate, { is_archived: false, employment_status: 'Active' });
+        if (err) transitionErrors.push(`Faculty restore: ${err.message}`);
+      }
+
+      await fetchData();
+      if (refreshAcademicYear) await refreshAcademicYear();
+
+      const label = targetSy?.year_label || 'Selected School Year';
+      if (transitionErrors.length > 0) {
+        setSySwitchNotice(`Switched to S.Y. ${label} with warnings: ${transitionErrors.join(' | ')}`);
+      } else {
+        setSySwitchNotice(
+          `Active School Year set to S.Y. ${label}. Moved ${stuToArchive.length} un-enrolled student(s) and ${facToArchive.length} unassigned faculty member(s) to Archived.`
+        );
+      }
+    } finally {
+      setSwitchingSyId(null);
     }
-    await fetchData();
-    if (refreshAcademicYear) await refreshAcademicYear();
   }
 
   async function handleToggleQuarter(quarterId, isCurrentActive) {
@@ -470,9 +607,22 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
     fetchData();
   }
 
-  async function handleAddSchoolYear(e) {
+  async function handleSaveSchoolYear(e) {
     e.preventDefault();
-    if (!newSyLabel) return;
+    const cleanLabel = newSyLabel.trim();
+    if (!cleanLabel) {
+      setSyFormError('Please enter a school year label (e.g. 2026-2027).');
+      return;
+    }
+    const duplicate = years.find(
+      y =>
+        String(y.year_label || '').trim().toLowerCase() === cleanLabel.toLowerCase() &&
+        String(y.id) !== String(editingSy?.id || '')
+    );
+    if (duplicate) {
+      setSyFormError(`School Year "${cleanLabel}" already exists.`);
+      return;
+    }
     if (newSyStart && newSyEnd && newSyEnd <= newSyStart) {
       setSyFormError('End date must be later than start date.');
       return;
@@ -480,83 +630,174 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
     setSySaving(true);
     setSyFormError('');
 
+    const numSem = Math.max(1, Math.min(6, Number(newSySemesters) || 2));
+    const numQ = Math.max(1, Math.min(8, Number(newSyQuarters) || 4));
+    const buildQuarterMeta = (i) => {
+      let semName = 'Full Year';
+      if (numSem >= 2) {
+        const semIdx = Math.min(numSem, Math.ceil((i / numQ) * numSem));
+        const sOrd = semIdx === 1 ? '1st' : semIdx === 2 ? '2nd' : semIdx === 3 ? '3rd' : `${semIdx}th`;
+        semName = `${sOrd} Semester`;
+      }
+      const qOrdinal = i === 1 ? '1st' : i === 2 ? '2nd' : i === 3 ? '3rd' : `${i}th`;
+      return { quarter_number: i, quarter_name: `${qOrdinal} Quarter`, semester_name: semName };
+    };
+
     try {
-      // 1. Insert school year record with semester_count and quarter_count
-      const syPayload = {
-        year_label: newSyLabel,
+      let savedSy = null;
+      const baseFields = {
+        year_label: cleanLabel,
         start_date: newSyStart || null,
-        end_date:   newSyEnd || null,
-        is_active:  years.length === 0,
-        semester_count: Number(newSySemesters),
-        quarter_count:  Number(newSyQuarters),
+        end_date: newSyEnd || null,
+      };
+      const fullFields = {
+        ...baseFields,
+        semester_count: numSem,
+        quarter_count: numQ,
       };
 
-      // Try inserting with semester/quarter count columns; fallback gracefully if columns not present yet
-      let createdSy = null;
-      const { data: insertedSy, error } = await supabase.from('school_years').insert([syPayload]).select().single();
-      if (error) {
-        // If columns don't exist yet, retry with base columns
-        if (error.message && (error.message.includes('semester_count') || error.message.includes('quarter_count') || error.code === '42703')) {
-          const { data: baseSy, error: baseErr } = await supabase.from('school_years').insert([{
-            year_label: newSyLabel,
-            start_date: newSyStart || null,
-            end_date:   newSyEnd || null,
-            is_active:  years.length === 0,
-          }]).select().single();
-          if (baseErr) throw baseErr;
-          createdSy = baseSy;
-        } else {
-          throw error;
+      if (editingSy?.id) {
+        let { data: updatedSy, error: updErr } = await supabase
+          .from('school_years')
+          .update(fullFields)
+          .eq('id', editingSy.id)
+          .select()
+          .single();
+        if (updErr && (updErr.message?.includes('semester_count') || updErr.message?.includes('quarter_count') || updErr.code === '42703')) {
+          ({ data: updatedSy, error: updErr } = await supabase
+            .from('school_years')
+            .update(baseFields)
+            .eq('id', editingSy.id)
+            .select()
+            .single());
+        }
+        if (updErr) throw updErr;
+        savedSy = updatedSy || { ...editingSy, ...fullFields };
+
+        // While editing an inactive S.Y. before activating, align its grading periods if counts changed or none exist
+        if (!editingSy.is_active) {
+          const { data: exQuarters } = await supabase
+            .from('quarters')
+            .select('id, quarter_number')
+            .eq('school_year_id', editingSy.id)
+            .order('quarter_number', { ascending: true });
+          const currentQs = exQuarters ?? [];
+          const countsChanged =
+            currentQs.length !== numQ || Number(editingSy.semester_count ?? 2) !== numSem;
+
+          if (currentQs.length === 0) {
+            const quarterRows = Array.from({ length: numQ }, (_, idx) => ({
+              school_year_id: editingSy.id,
+              ...buildQuarterMeta(idx + 1),
+              is_active: idx === 0,
+              is_grading_open: idx < 2,
+            }));
+            const { error: qErr } = await supabase.from('quarters').insert(quarterRows);
+            if (qErr) {
+              if (/semester_name|42703|column/i.test(qErr.message || qErr.code || '')) {
+                const fallbackRows = quarterRows.map(r => { const rest = { ...r }; delete rest.semester_name; return rest; });
+                const { error: qFbErr } = await supabase.from('quarters').insert(fallbackRows);
+                if (qFbErr) throw qFbErr;
+              } else {
+                throw qErr;
+              }
+            }
+          } else if (countsChanged) {
+            for (const q of currentQs.slice(numQ)) {
+              const { error: delQErr } = await supabase.from('quarters').delete().eq('id', q.id);
+              if (delQErr) throw delQErr;
+            }
+            const sharedCount = Math.min(currentQs.length, numQ);
+            for (let i = 1; i <= sharedCount; i++) {
+              const meta = buildQuarterMeta(i);
+              const qRow = currentQs[i - 1];
+              let { error: uErr } = await supabase.from('quarters').update(meta).eq('id', qRow.id);
+              if (uErr && /semester_name|42703|column/i.test(uErr.message || uErr.code || '')) {
+                const { quarter_number, quarter_name } = meta;
+                ({ error: uErr } = await supabase.from('quarters').update({ quarter_number, quarter_name }).eq('id', qRow.id));
+              }
+              if (uErr) throw uErr;
+            }
+            if (numQ > currentQs.length) {
+              const extraRows = [];
+              for (let i = currentQs.length + 1; i <= numQ; i++) {
+                extraRows.push({
+                  school_year_id: editingSy.id,
+                  ...buildQuarterMeta(i),
+                  is_active: false,
+                  is_grading_open: i <= 2,
+                });
+              }
+              const { error: insErr } = await supabase.from('quarters').insert(extraRows);
+              if (insErr) {
+                if (/semester_name|42703|column/i.test(insErr.message || insErr.code || '')) {
+                  const fbExtra = extraRows.map(r => { const rest = { ...r }; delete rest.semester_name; return rest; });
+                  const { error: fbErr } = await supabase.from('quarters').insert(fbExtra);
+                  if (fbErr) throw fbErr;
+                } else {
+                  throw insErr;
+                }
+              }
+            }
+          }
         }
       } else {
-        createdSy = insertedSy;
-      }
-
-      if (createdSy) {
-        const numQ = Math.max(1, Number(newSyQuarters) || 4);
-        const numSem = Math.max(1, Number(newSySemesters) || 2);
-        const quarterRows = [];
-
-        for (let i = 1; i <= numQ; i++) {
-          let semName = 'Full Year';
-          if (numSem >= 2) {
-            const semIdx = Math.min(numSem, Math.ceil((i / numQ) * numSem));
-            const sOrd = semIdx === 1 ? '1st' : semIdx === 2 ? '2nd' : semIdx === 3 ? '3rd' : `${semIdx}th`;
-            semName = `${sOrd} Semester`;
-          }
-
-          const qOrdinal = i === 1 ? '1st' : i === 2 ? '2nd' : i === 3 ? '3rd' : `${i}th`;
-          quarterRows.push({
-            school_year_id: createdSy.id,
-            quarter_number: i,
-            quarter_name: `${qOrdinal} Quarter`,
-            semester_name: semName,
-            is_active: i === 1,
-            is_grading_open: i <= 2,
-          });
-        }
-
-        // Try inserting with semester_name, fallback only on missing column error
-        const { error: qErr } = await supabase.from('quarters').insert(quarterRows);
-        if (qErr) {
-          if (/semester_name|42703|column/i.test(qErr.message || qErr.code || '')) {
-            const fallbackRows = quarterRows.map(r => { const rest = { ...r }; delete rest.semester_name; return rest; });
-            const { error: qFbErr } = await supabase.from('quarters').insert(fallbackRows);
-            if (qFbErr) throw qFbErr;
+        const syPayload = { ...fullFields, is_active: years.length === 0 };
+        let createdSy = null;
+        const { data: insertedSy, error } = await supabase.from('school_years').insert([syPayload]).select().single();
+        if (error) {
+          if (error.message && (error.message.includes('semester_count') || error.message.includes('quarter_count') || error.code === '42703')) {
+            const { data: baseSy, error: baseErr } = await supabase
+              .from('school_years')
+              .insert([{ ...baseFields, is_active: years.length === 0 }])
+              .select()
+              .single();
+            if (baseErr) throw baseErr;
+            createdSy = baseSy;
           } else {
-            throw qErr;
+            throw error;
+          }
+        } else {
+          createdSy = insertedSy;
+        }
+        savedSy = createdSy;
+
+        if (createdSy) {
+          const quarterRows = Array.from({ length: numQ }, (_, idx) => ({
+            school_year_id: createdSy.id,
+            ...buildQuarterMeta(idx + 1),
+            is_active: idx === 0,
+            is_grading_open: idx < 2,
+          }));
+          const { error: qErr } = await supabase.from('quarters').insert(quarterRows);
+          if (qErr) {
+            if (/semester_name|42703|column/i.test(qErr.message || qErr.code || '')) {
+              const fallbackRows = quarterRows.map(r => { const rest = { ...r }; delete rest.semester_name; return rest; });
+              const { error: qFbErr } = await supabase.from('quarters').insert(fallbackRows);
+              if (qFbErr) throw qFbErr;
+            } else {
+              throw qErr;
+            }
           }
         }
       }
 
+      const shouldActivate = Boolean(syActivateAfterSave && savedSy && !savedSy.is_active);
       setSyModal(false);
+      setEditingSy(null);
       setNewSyLabel('');
       setNewSyStart('');
       setNewSyEnd('');
-      setNewSySemesters(2);
-      setNewSyQuarters(4);
-      fetchData();
-      if (refreshAcademicYear) refreshAcademicYear();
+      setNewSySemesters('2');
+      setNewSyQuarters('4');
+      setSyActivateAfterSave(false);
+
+      if (shouldActivate) {
+        await handleSetActiveSY(savedSy.id, savedSy);
+      } else {
+        await fetchData();
+        if (refreshAcademicYear) refreshAcademicYear();
+      }
     } catch (err) {
       setSyFormError(err.message || 'Failed to save school year');
     } finally {
@@ -885,10 +1126,16 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
               Switch active school years and control quarterly grade encoding windows.
             </p>
           </div>
-          <button className="btn btn-primary" onClick={() => { setSyFormError(''); setSyModal(true); }}>
+          <button className="btn btn-primary" onClick={() => openSyModal(null)}>
             <IcoAdd /> Add New School Year
           </button>
         </div>
+
+        {sySwitchNotice && (
+          <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#166534', padding: '10px 14px', borderRadius: '8px', margin: '12px 0 4px 0', fontSize: '13px', fontWeight: '500' }}>
+            {sySwitchNotice}
+          </div>
+        )}
 
         {loading ? (
           <p style={{ padding: '20px' }}>Loading academic calendar...</p>
@@ -897,7 +1144,7 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
             <p style={{ color: '#666', marginBottom: '12px', fontSize: '14px' }}>
               No school years found in database.
             </p>
-            <button className="btn btn-primary btn-sm" onClick={() => { setSyFormError(''); setSyModal(true); }}>
+            <button className="btn btn-primary btn-sm" onClick={() => openSyModal(null)}>
               <IcoAdd /> Create First School Year
             </button>
           </div>
@@ -914,15 +1161,29 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
                   boxShadow: sy.is_active ? '0 4px 12px rgba(139,0,0,0.08)' : 'none',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
                   <h3 style={{ margin: 0, fontSize: '17px', color: '#8B0000', fontWeight: '700' }}>{sy.year_label}</h3>
-                  {sy.is_active ? (
-                    <span style={styles.badgeActive}><IcoCheck /> ACTIVE S.Y.</span>
-                  ) : (
-                    <button className="btn btn-secondary btn-sm" onClick={() => handleSetActiveSY(sy.id)}>
-                      Set as Active
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => openSyModal(sy)}
+                      title={`Edit details for S.Y. ${sy.year_label}`}
+                    >
+                      <IcoEdit /> Edit
                     </button>
-                  )}
+                    {sy.is_active ? (
+                      <span style={styles.badgeActive}><IcoCheck /> ACTIVE S.Y.</span>
+                    ) : (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        disabled={Boolean(switchingSyId)}
+                        onClick={() => handleSetActiveSY(sy.id)}
+                      >
+                        {switchingSyId === sy.id ? 'Activating...' : 'Set as Active'}
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div style={{ fontSize: '13px', color: '#555', lineHeight: '1.6' }}>
                   <div><strong>Start Date:</strong> {sy.start_date || 'Not set'}</div>
@@ -1129,15 +1390,21 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         </div>
       </div>
 
-      {/* Modal: Add School Year */}
+      {/* Modal: Add / Edit School Year */}
       {syModal && (
         <div className="modal active">
           <div className="modal-content">
             <div className="modal-header">
-              <h3 className="modal-title"><IcoAdd /> New School Year</h3>
-              <button className="modal-close" onClick={() => setSyModal(false)}><IcoClose /></button>
+              <h3 className="modal-title">
+                {editingSy ? (
+                  <><IcoEdit /> Edit School Year ({editingSy.year_label})</>
+                ) : (
+                  <><IcoAdd /> New School Year</>
+                )}
+              </h3>
+              <button className="modal-close" onClick={() => { setSyModal(false); setEditingSy(null); }}><IcoClose /></button>
             </div>
-            <form onSubmit={handleAddSchoolYear}>
+            <form onSubmit={handleSaveSchoolYear}>
               <div className="modal-body">
                 {syFormError && (
                   <div style={{ color: '#dc3545', background: '#f8d7da', padding: '10px', borderRadius: '6px', marginBottom: '14px', fontSize: '13px' }}>
@@ -1173,11 +1440,12 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
                         className="filter-select"
                         style={{ width: '100%' }}
                         value={newSySemesters}
-                        onChange={e => setNewSySemesters(Math.max(1, Math.min(6, Number(e.target.value) || 1)))}
+                        onChange={e => setNewSySemesters(e.target.value)}
+                        onBlur={() => setNewSySemesters(v => String(Math.max(1, Math.min(6, Number(v) || 2))))}
                         required
                       />
                       <small style={{ color: '#666', fontSize: '11px', marginTop: '4px', display: 'block' }}>
-                        e.g. 2 for Standard Semestral (1st & 2nd), 1 for Full Year, 3 for Trimesters
+                        e.g. 2 for Standard Semestral (1st &amp; 2nd), 1 for Full Year, 3 for Trimesters
                       </small>
                     </div>
 
@@ -1190,20 +1458,42 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
                         className="filter-select"
                         style={{ width: '100%' }}
                         value={newSyQuarters}
-                        onChange={e => setNewSyQuarters(Math.max(1, Math.min(8, Number(e.target.value) || 1)))}
+                        onChange={e => setNewSyQuarters(e.target.value)}
+                        onBlur={() => setNewSyQuarters(v => String(Math.max(1, Math.min(8, Number(v) || 4))))}
                         required
                       />
                       <small style={{ color: '#666', fontSize: '11px', marginTop: '4px', display: 'block' }}>
-                        Total grading periods to generate (e.g. 4 for standard Q1-Q4, 2 for Sem 1 & 2)
+                        Total grading periods to generate (e.g. 4 for standard Q1-Q4, 2 for Sem 1 &amp; 2)
                       </small>
                     </div>
                   </div>
+                  {editingSy?.is_active && (
+                    <small style={{ color: '#873800', fontSize: '11.5px', display: 'block', marginTop: '4px' }}>
+                      Tip: Custom quarter names and open grading windows for the active S.Y. are managed under Grading Periods below.
+                    </small>
+                  )}
                 </div>
+
+                {!editingSy?.is_active && (years.length > 0 || editingSy) && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '14px', fontSize: '13px', fontWeight: '600', color: '#8B0000', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={syActivateAfterSave}
+                      onChange={e => setSyActivateAfterSave(e.target.checked)}
+                    />
+                    Set as Active School Year immediately after saving
+                  </label>
+                )}
               </div>
               <div className="modal-footer">
-                <button type="button" className="btn btn-secondary" onClick={() => setSyModal(false)}>Cancel</button>
+                <button type="button" className="btn btn-secondary" onClick={() => { setSyModal(false); setEditingSy(null); }}>Cancel</button>
                 <button type="submit" className="btn btn-primary" disabled={sySaving}>
-                  <IcoSave /> {sySaving ? 'Saving...' : 'Create S.Y.'}
+                  <IcoSave />{' '}
+                  {sySaving
+                    ? 'Saving...'
+                    : editingSy
+                      ? (syActivateAfterSave ? 'Save & Activate S.Y.' : 'Save Changes')
+                      : (syActivateAfterSave ? 'Create & Activate S.Y.' : 'Create S.Y.')}
                 </button>
               </div>
             </form>

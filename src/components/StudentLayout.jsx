@@ -5,7 +5,7 @@ import StudentSidebar from './StudentSidebar';
 import MobileNavbar from './MobileNavbar';
 
 export default function StudentLayout() {
-  const { session, role, isPasswordRecovery } = useAuth();
+  const { session, role, isPasswordRecovery, selectedSchoolYear, activeSchoolYear, setSelectedSchoolYear, isHistoricalYear } = useAuth();
   const location = useLocation();
   // Sidebar is open only for the route it was opened on, so navigating closes it
   // automatically without resetting state inside an effect.
@@ -45,6 +45,45 @@ export default function StudentLayout() {
             role="student"
             onToggleSidebar={() => setSidebarOpen(prev => !prev)}
           />
+          {isHistoricalYear && selectedSchoolYear && (
+            <div style={{
+              background: '#fffbe6',
+              borderBottom: '1px solid #ffe58f',
+              padding: '10px 20px',
+              fontSize: '13px',
+              color: '#873800',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                <span>
+                  Viewing archived records for <strong>S.Y. {selectedSchoolYear.year_label}</strong>.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSchoolYear(activeSchoolYear)}
+                style={{
+                  padding: '4px 12px',
+                  fontSize: '12px',
+                  fontWeight: '600',
+                  borderRadius: '4px',
+                  background: '#8B0000',
+                  color: '#fff',
+                  border: 'none',
+                  cursor: 'pointer',
+                }}
+              >
+                Return to Active S.Y. ({activeSchoolYear?.year_label || 'Current'})
+              </button>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>

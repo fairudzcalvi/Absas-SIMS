@@ -5,6 +5,7 @@ import { cleanSectionName, formatGradeSection } from '../utils/formatters';
 import CreateLoginModal from '../components/CreateLoginModal';
 import { normalizeEmailOrNull } from '../utils/email';
 import { isStudentIdViolation, isLrnViolation } from '../utils/studentId';
+import { calculateStackedDiscount, resolveAutoSiblingEligibility } from '../utils/financeRules';
 
 function IcoKey() {
   return (
@@ -236,6 +237,7 @@ export default function StudentsPage() {
           latestEnrByStu.set(e.student_record_id, e);
         }
 
+        const isArchRow = (s) => Boolean(s.is_archived) || ['archived', 'graduated'].includes((s.status ?? '').toLowerCase());
         let mappedStudents = stuRes.data ?? [];
         if (currentSy?.id) {
           if (isHistoricalYear) {
@@ -244,6 +246,12 @@ export default function StudentsPage() {
               .map(s => {
                 const e = latestEnrByStu.get(s.student_record_id);
                 const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
+                const enrStLower = (e.enrollment_status || 'Enrolled').toLowerCase();
+                const histStatus =
+                  enrStLower === 'graduated' ? 'Graduated' :
+                  enrStLower === 'dropped' ? 'Dropped' :
+                  enrStLower === 'transferred out' ? 'Transferred Out' : 'Active';
+                const histArchived = ['dropped', 'transferred out'].includes(enrStLower);
                 return {
                   ...s,
                   grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
@@ -253,17 +261,29 @@ export default function StudentsPage() {
                   scholarship_id: e.scholarship_id ?? null,
                   secondary_scholarship_id: e.secondary_scholarship_id ?? null,
                   student_type: e.enrollment_type || s.student_type,
+                  status: histStatus,
+                  is_archived: histArchived,
+                  hasSyEnrollment: true,
                 };
               });
           } else {
             mappedStudents = mappedStudents
               .filter(s => {
                 const e = latestEnrByStu.get(s.student_record_id);
-                return !e || !['Dropped', 'Transferred Out'].includes(e.enrollment_status);
+                if (isArchRow(s)) return true;
+                if (!e) return false;
+                return !['Dropped', 'Transferred Out'].includes(e.enrollment_status);
               })
               .map(s => {
                 const e = latestEnrByStu.get(s.student_record_id);
-                if (!e) return s;
+                if (!e) {
+                  return {
+                    ...s,
+                    current_section_id: null,
+                    section_name: '',
+                    hasSyEnrollment: false,
+                  };
+                }
                 const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
                 return {
                   ...s,
@@ -273,6 +293,7 @@ export default function StudentsPage() {
                   current_strand_id: e.strand_id ?? s.current_strand_id,
                   scholarship_id: e.scholarship_id ?? s.scholarship_id,
                   secondary_scholarship_id: e.secondary_scholarship_id ?? s.secondary_scholarship_id,
+                  hasSyEnrollment: true,
                 };
               });
           }
@@ -307,6 +328,26 @@ export default function StudentsPage() {
   const femaleActive  = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'female').length;
   const shsCount      = activeStudentsList.filter(s => Number(s.grade_level) >= 11).length;
   const archivedCount = students.filter(isArchivedOrGraduated).length;
+
+  const siblingPool = isHistoricalYear ? students : activeStudentsList;
+  const viewSiblingInfo = viewStudent
+    ? resolveAutoSiblingEligibility({
+        targetStudent: viewStudent,
+        allStudents: siblingPool,
+        scholarships,
+        primaryGrantId: viewStudent.scholarship_id || '',
+        secondaryGrantId: viewStudent.secondary_scholarship_id || '',
+      })
+    : null;
+  const editSiblingInfo = modalOpen
+    ? resolveAutoSiblingEligibility({
+        targetStudent: { ...(editStudent || {}), ...form },
+        allStudents: siblingPool,
+        scholarships,
+        primaryGrantId: form.scholarship_id || '',
+        secondaryGrantId: form.secondary_scholarship_id || '',
+      })
+    : null;
 
   /* Filtered students list */
   const filteredStudents = students.filter(s => {
@@ -748,6 +789,49 @@ export default function StudentsPage() {
               .eq('id', targetEnr.id);
           }
         }
+
+        const { data: exFins } = await supabase
+          .from('student_finances')
+          .select('*')
+          .eq('student_record_id', editStudent.student_record_id)
+          .eq('school_year_id', targetSyId)
+          .limit(1);
+        const exFin = (exFins ?? [])[0];
+        if (exFin) {
+          const priSch = scholarships.find(sc => String(sc.id) === String(form.scholarship_id)) || null;
+          const secSch = scholarships.find(sc => String(sc.id) === String(form.secondary_scholarship_id)) || null;
+          const fTuition = Number(exFin.tuition_fee || 0);
+          const fMisc = Number(exFin.miscellaneous_fee || 0);
+          const stacked = calculateStackedDiscount({
+            tuition: fTuition,
+            grossTotal: fTuition + fMisc,
+            primaryScholarship: priSch,
+            secondaryScholarship: secSch,
+          });
+          const paidAmt = Number(exFin.amount_paid || 0);
+          const netDue = Math.max(0, (fTuition + fMisc) - stacked.discount);
+          const updSt = (netDue <= 0 || paidAmt >= netDue) ? 'paid' : paidAmt > 0 ? 'partial' : 'unpaid';
+          const keyCol = exFin.finance_id ? 'finance_id' : 'id';
+          const keyVal = exFin.finance_id || exFin.id;
+          let finUpdQ = supabase.from('student_finances').update({
+            scholarship_id: priSch?.id || null,
+            secondary_scholarship_id: secSch?.id || null,
+            discount_amount: stacked.discount,
+            discount_breakdown: stacked.breakdown,
+            status: updSt,
+          });
+          finUpdQ = keyVal ? finUpdQ.eq(keyCol, keyVal) : finUpdQ.eq('student_record_id', editStudent.student_record_id);
+          const finUpdRes = await finUpdQ;
+          if (finUpdRes.error && /column|schema cache|42703/i.test(finUpdRes.error.message || '')) {
+            let finFbQ = supabase.from('student_finances').update({
+              scholarship_id: priSch?.id || null,
+              discount_amount: stacked.discount,
+              status: updSt,
+            });
+            finFbQ = keyVal ? finFbQ.eq(keyCol, keyVal) : finFbQ.eq('student_record_id', editStudent.student_record_id);
+            await finFbQ;
+          }
+        }
       }
 
       setModalOpen(false);
@@ -771,6 +855,11 @@ export default function StudentsPage() {
   async function confirmArchive() {
     if (!archiveTarget) return;
     const { student, shouldArchive } = archiveTarget;
+    if (!shouldArchive && currentSy?.id && student.hasSyEnrollment === false) {
+      setArchiveTarget(null);
+      navigate(`/dashboard/enrollment?continuing=true&student=${student.student_record_id}`);
+      return;
+    }
     try {
       const { error } = await supabase
         .from('students')
@@ -1322,6 +1411,27 @@ export default function StudentsPage() {
                 <div><span style={{ fontWeight: '600' }}>Relationship:</span> {viewStudent.guardian_relation || 'Parent'}</div>
                 <div><span style={{ fontWeight: '600' }}>Emergency Contact:</span> {viewStudent.guardian_contact || '—'}</div>
               </div>
+              {viewSiblingInfo && viewSiblingInfo.matchedSiblings.length > 0 && (
+                <div style={{ marginTop: '12px', padding: '10px 12px', borderRadius: '6px', background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: '12.5px', color: '#166534' }}>
+                  <div style={{ fontWeight: '700', marginBottom: '4px' }}>
+                    Detected Sibling Record(s) ({viewSiblingInfo.matchedSiblings.length})
+                  </div>
+                  <div style={{ marginBottom: '4px' }}>
+                    {viewSiblingInfo.matchedSiblings
+                      .map(s => `${s.first_name} ${s.last_name} (Grade ${s.grade_level || '-'}, ${s.student_id || 'Pending ID'})`)
+                      .join(', ')}
+                  </div>
+                  <div style={{ fontSize: '12px' }}>
+                    {viewSiblingInfo.alreadyHasSibling
+                      ? 'Status: 10% Sibling Discount is currently applied.'
+                      : viewSiblingInfo.hasFullWaiver
+                        ? 'Status: Ineligible for additional sibling discount (student holds a 100% tuition waiver).'
+                        : viewSiblingInfo.eligible
+                          ? 'Status: Eligible for 10% Sibling Discount (assignable in Edit Profile, Finance, or Scholarships & Grants).'
+                          : 'Status: Siblings matched under same parent/guardian record.'}
+                  </div>
+                </div>
+              )}
             </div>
             <div className="modal-footer">
               <button className="btn btn-secondary" onClick={() => setViewStudent(null)}>Close</button>
@@ -1735,6 +1845,44 @@ export default function StudentsPage() {
                       <input value={form.guardian_contact} onChange={e => setForm(f => ({ ...f, guardian_contact: e.target.value }))} placeholder="09XX-XXX-XXXX" />
                     </div>
                   </div>
+                  {editSiblingInfo && editSiblingInfo.matchedSiblings.length > 0 && (
+                    <div style={{ marginTop: '12px', padding: '10px 12px', borderRadius: '6px', background: '#f0fdf4', border: '1px solid #bbf7d0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: '12.5px', color: '#166534' }}>
+                        <div style={{ fontWeight: '700' }}>
+                          Sibling Record Detected ({editSiblingInfo.matchedSiblings.length})
+                        </div>
+                        <div>
+                          Matches {editSiblingInfo.matchedSiblings.map(s => `${s.first_name} ${s.last_name} (Gr. ${s.grade_level || '-'})`).join(', ')} under the same parent/guardian record.
+                        </div>
+                        <div style={{ fontSize: '12px', marginTop: '2px' }}>
+                          {editSiblingInfo.alreadyHasSibling
+                            ? '10% Sibling Discount is selected in Academic Placement & Grants above.'
+                            : editSiblingInfo.hasFullWaiver
+                              ? 'Skipped by policy: student already has a 100% tuition waiver.'
+                              : editSiblingInfo.eligible
+                                ? 'Eligible for 10% Sibling Discount.'
+                                : 'No active Sibling Discount program configured in Scholarships.'}
+                        </div>
+                      </div>
+                      {editSiblingInfo.eligible && !editSiblingInfo.alreadyHasSibling && editSiblingInfo.siblingGrant && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ borderColor: '#15803d', color: '#15803d', background: '#fff' }}
+                          onClick={() => {
+                            const grantId = String(editSiblingInfo.siblingGrant.id);
+                            setForm(f => ({
+                              ...f,
+                              secondary_scholarship_id: !f.secondary_scholarship_id || f.scholarship_id ? grantId : f.secondary_scholarship_id,
+                              scholarship_id: f.secondary_scholarship_id && !f.scholarship_id ? grantId : f.scholarship_id,
+                            }));
+                          }}
+                        >
+                          Apply 10% Sibling Discount
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Section 5: Account Status & Lifecycle */}
@@ -1793,6 +1941,10 @@ export default function StudentsPage() {
                   <>
                     <strong>What happens when archived:</strong> The student is removed from active class lists, but their full academic history, past grades, and payment receipts are <strong>permanently preserved</strong>.
                   </>
+                ) : archiveTarget.student.hasSyEnrollment === false ? (
+                  <>
+                    <strong>Re-Enrollment Required:</strong> This student was archived from a previous school year and is not yet enrolled in <strong>S.Y. {currentSy?.year_label || 'Active'}</strong>. Continuing will open <strong>Enrollment Intake</strong> so you can promote or re-enroll them into the active school year.
+                  </>
                 ) : (
                   <>
                     <strong>What happens when restored:</strong> The student returns to the active enrollment roster.
@@ -1806,7 +1958,11 @@ export default function StudentsPage() {
                 className="btn btn-primary"
                 onClick={confirmArchive}
               >
-                {archiveTarget.shouldArchive ? 'Yes, Archive Student' : 'Yes, Restore Student'}
+                {archiveTarget.shouldArchive
+                  ? 'Yes, Archive Student'
+                  : archiveTarget.student.hasSyEnrollment === false
+                    ? 'Restore & Re-Enroll Student'
+                    : 'Yes, Restore Student'}
               </button>
             </div>
           </div>

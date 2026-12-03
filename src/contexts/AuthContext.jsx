@@ -145,23 +145,41 @@ export function AuthProvider({ children }) {
       return;
     }
 
-    if (!currentSession?.user?.email) {
+    if (!currentSession?.user?.email && !currentSession?.user?.id) {
       setRole('unknown');
       setProfile(null);
       return;
     }
 
     try {
-      // Case-insensitive match so legacy mixed-case emails in the DB still resolve a role
-      const email = emailPattern(currentSession.user.email);
+      // Anchor lookup on auth user_id first, with case-insensitive email fallback for legacy linked records
+      const authUid = currentSession.user.id || null;
+      const email = currentSession.user.email ? emailPattern(currentSession.user.email) : '';
+
+      async function findAnchoredProfile(table) {
+        if (authUid) {
+          const byUid = await supabase
+            .from(table)
+            .select('*')
+            .eq('user_id', authUid)
+            .limit(1)
+            .maybeSingle();
+          if (!byUid.error && byUid.data) return byUid.data;
+        }
+        if (email) {
+          const byEmail = await supabase
+            .from(table)
+            .select('*')
+            .ilike('email', email)
+            .limit(1)
+            .maybeSingle();
+          if (!byEmail.error && byEmail.data) return byEmail.data;
+        }
+        return null;
+      }
 
       // Check admins first
-      const { data: admin } = await supabase
-        .from('admins')
-        .select('*')
-        .ilike('email', email)
-        .limit(1)
-        .maybeSingle();
+      const admin = await findAnchoredProfile('admins');
 
       if (admin) {
         setRole('admin');
@@ -170,12 +188,7 @@ export function AuthProvider({ children }) {
       }
 
       // Then check faculty (teachers)
-      const { data: faculty } = await supabase
-        .from('faculty')
-        .select('*')
-        .ilike('email', email)
-        .limit(1)
-        .maybeSingle();
+      const faculty = await findAnchoredProfile('faculty');
 
       if (faculty) {
         const empStatus = (faculty.employment_status || 'active').toLowerCase();
@@ -190,12 +203,7 @@ export function AuthProvider({ children }) {
       }
 
       // Then check students
-      const { data: student } = await supabase
-        .from('students')
-        .select('*')
-        .ilike('email', email)
-        .limit(1)
-        .maybeSingle();
+      const student = await findAnchoredProfile('students');
 
       if (student) {
         const stuStatus = (student.status || 'active').toLowerCase();

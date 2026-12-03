@@ -3,6 +3,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
+import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 
 function IcoTranscript() {
   return (
@@ -20,12 +21,13 @@ const DEFAULT_QUARTERS = ['1Q', '2Q', '3Q', '4Q'];
 const DEFAULT_Q_LABELS = { '1Q': '1st Qtr', '2Q': '2nd Qtr', '3Q': '3rd Qtr', '4Q': '4th Qtr' };
 
 export default function StudentTranscriptPage() {
-  const { supabase, profile, activePolicy, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
+  const { supabase, profile, activePolicy, selectedSchoolYear, activeSchoolYear, activeQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
   const [grades, setGrades]         = useState([]);
   const [dbSubjects, setDbSubjects] = useState([]);
   const [strandCode, setStrandCode] = useState(null);
+  const [sySnapshot, setSySnapshot] = useState(null);
   const [transcript, setTranscript] = useState(null);
   const [quarterList, setQuarterList] = useState(DEFAULT_QUARTERS);
   const [quarterLabels, setQuarterLabels] = useState(DEFAULT_Q_LABELS);
@@ -60,20 +62,14 @@ export default function StudentTranscriptPage() {
           trQuery = trQuery.eq('school_year', currentSy.year_label);
         }
 
-        const [{ data: g }, { data: t }, { data: subjs }, { data: strData }, { data: finRows }, { data: schList }, feesData] = await Promise.all([
+        const [{ data: g }, { data: t }, { data: subjs }, snap, { data: finRows }, { data: schList }, feesData] = await Promise.all([
           gQuery,
           trQuery.maybeSingle(),
           supabase
             .from('subjects')
             .select('subject_name, grade_level, strand_id, status')
             .eq('status', 'Active'),
-          profile.current_strand_id
-            ? supabase
-                .from('shs_strands')
-                .select('strand_code')
-                .eq('id', profile.current_strand_id)
-                .maybeSingle()
-            : Promise.resolve({ data: null }),
+          fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear }),
           supabase
             .from('student_finances')
             .select('*')
@@ -105,16 +101,17 @@ export default function StudentTranscriptPage() {
           (finRows ?? []).find(
             f => (currentSy?.id && f.school_year_id === currentSy.id) || (currentSy?.year_label && f.school_year === currentSy.year_label)
           ) ||
-          (finRows ?? []).find(f => !f.school_year_id && !f.school_year) ||
+          (!isHistoricalYear ? (finRows ?? []).find(f => !f.school_year_id && !f.school_year) : null) ||
           null;
-        const priSchId = finRow ? finRow.scholarship_id : profile.scholarship_id;
-        const secSchId = finRow ? finRow.secondary_scholarship_id : profile.secondary_scholarship_id;
+        const priSchId = finRow ? finRow.scholarship_id : snap.scholarshipId;
+        const secSchId = finRow ? finRow.secondary_scholarship_id : snap.secondaryScholarshipId;
         const priSch = (schList ?? []).find(sc => String(sc.id) === String(priSchId)) || null;
         const secSch = (schList ?? []).find(sc => String(sc.id) === String(secSchId)) || null;
 
-        let effectiveFees = getBaseFees(profile.grade_level, feesData);
+        const effectiveGrade = snap.gradeLevel ?? (g?.[0]?.grade_level ?? null);
+        let effectiveFees = getBaseFees(effectiveGrade, feesData);
         let effectiveFinRow = finRow;
-        if (!finRow && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
+        if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
           const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
           effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
           effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
@@ -130,10 +127,11 @@ export default function StudentTranscriptPage() {
         }));
 
         if (!ignore) {
+          setSySnapshot(snap);
           setGrades(g ?? []);
           setTranscript(t);
           setDbSubjects(subjs ?? []);
-          setStrandCode(strData?.strand_code ?? null);
+          setStrandCode(snap.strandCode ?? null);
         }
       } catch (err) {
         console.error('Error fetching transcript details:', err);
@@ -143,14 +141,15 @@ export default function StudentTranscriptPage() {
     }
     fetch();
     return () => { ignore = true; };
-  }, [supabase, profile, currentSy, activeQuarter]);
+  }, [supabase, profile, currentSy, activeQuarter, isHistoricalYear]);
 
   // Derive complete subject list strictly ordered by DepEd curriculum
-  const studentGrade = profile?.grade_level ? Number(profile.grade_level) : null;
+  const effectiveGrade = sySnapshot?.gradeLevel ?? (isHistoricalYear ? (grades[0]?.grade_level ?? null) : profile?.grade_level);
+  const studentGrade = effectiveGrade ? Number(effectiveGrade) : null;
   const subjects = buildStudentSubjectList({
     gradeLevel: studentGrade,
-    strandCode: strandCode || profile?.strand_code,
-    strandId: profile?.current_strand_id || null,
+    strandCode: strandCode || (!isHistoricalYear ? profile?.strand_code : null),
+    strandId: sySnapshot?.strandId || (!isHistoricalYear ? profile?.current_strand_id : null) || null,
     dbSubjects,
     grades,
   });
@@ -205,8 +204,8 @@ export default function StudentTranscriptPage() {
             {[
               ['Student Name', `${s.first_name ?? ''} ${s.last_name ?? ''}`],
               ['DepEd LRN',    s.lrn_id || s.student_id || '—'],
-              ['Grade Level',  s.grade_level ? `Grade ${s.grade_level}` : '—'],
-              ['Section',      s.section_name],
+              ['Grade Level',  studentGrade ? `Grade ${studentGrade}` : '—'],
+              ['Section',      sySnapshot?.sectionName || (!isHistoricalYear ? s.section_name : '')],
               ['School Year',  currentSy?.year_label ?? transcript?.school_year ?? '2026-2027'],
             ].map(([label, val]) => (
               <div key={label}>
