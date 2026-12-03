@@ -890,15 +890,20 @@ export default function EnrollmentPage() {
     });
   })();
 
-  const studentLookupResults = wizardForm.existing_student_search
+  const lookupQuery = (wizardForm.existing_student_search || '').trim().toLowerCase();
+  const eligibleReturningStudents = students.filter(s => {
+    const st = String(s.status || '').toLowerCase();
+    return !enrolledInSySet.has(s.student_record_id) &&
+      !['graduated', 'dropped', 'transferred', 'transferred out'].includes(st);
+  });
+  const studentLookupResults = lookupQuery
     ? students.filter(s => {
-        const q = wizardForm.existing_student_search.toLowerCase();
         const fullName = `${s.first_name || ''} ${s.last_name || ''}`.toLowerCase();
         const stuId = (s.student_id || '').toLowerCase();
         const lrn = (s.lrn_id || '').toLowerCase();
-        return fullName.includes(q) || stuId.includes(q) || lrn.includes(q);
-      }).slice(0, 5)
-    : [];
+        return fullName.includes(lookupQuery) || stuId.includes(lookupQuery) || lrn.includes(lookupQuery);
+      }).slice(0, 20)
+    : eligibleReturningStudents.slice(0, 50);
 
   return (
     <>
@@ -1259,19 +1264,27 @@ export default function EnrollmentPage() {
                 <div>
                   <h4 style={{ margin: '0 0 12px 0', color: '#8B0000' }}>Search &amp; Select Existing Student</h4>
                   <p style={{ fontSize: '13px', color: '#555', marginBottom: '14px' }}>
-                    Type the student name, DepEd LRN, or Student ID to retrieve their permanent profile for promotion:
+                    Select an eligible returning student below or search by student name, DepEd LRN, or Student ID to retrieve their permanent profile:
                   </p>
-                  <div className="form-group">
+                  <div className="form-group" style={{ marginBottom: '8px' }}>
                     <input
-                      placeholder="Search existing student..."
+                      placeholder="Filter by student name, ID, or LRN..."
                       value={wizardForm.existing_student_search}
                       onChange={e => setWizardForm(f => ({ ...f, existing_student_search: e.target.value }))}
                       autoFocus
                     />
                   </div>
 
-                  {studentLookupResults.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '10px' }}>
+                  <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '6px' }}>
+                    {lookupQuery
+                      ? `Showing ${studentLookupResults.length} matching student record(s)`
+                      : eligibleReturningStudents.length > 0
+                        ? `Eligible returning students not yet enrolled (${eligibleReturningStudents.length} total)`
+                        : `All eligible students are already enrolled in S.Y. ${activeSchoolYear?.year_label || 'current'}. Search above to view any record.`}
+                  </div>
+
+                  {studentLookupResults.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '290px', overflowY: 'auto', paddingRight: '4px' }}>
                       {studentLookupResults.map(s => {
                         const existingEnr = enrollments.find(
                           e => e.student_record_id === s.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
@@ -1317,7 +1330,7 @@ export default function EnrollmentPage() {
                                 )}
                               </div>
                               <div style={{ fontSize: '12px', color: '#666' }}>
-                                ID: {s.student_id} | LRN: {s.lrn_id || 'N/A'} | Current: Grade {s.grade_level}
+                                ID: {s.student_id} | LRN: {s.lrn_id || 'N/A'} | Prior/Current: Grade {s.grade_level}
                               </div>
                             </div>
                             <div style={{ display: 'flex', gap: '6px' }}>
@@ -1344,7 +1357,11 @@ export default function EnrollmentPage() {
                         );
                       })}
                     </div>
-                  )}
+                  ) : lookupQuery ? (
+                    <div style={{ padding: '16px', textAlign: 'center', color: '#64748b', fontSize: '13px', background: '#f8fafc', borderRadius: '8px', border: '1px dashed #cbd5e1' }}>
+                      No student records found matching &ldquo;{wizardForm.existing_student_search}&rdquo;.
+                    </div>
+                  ) : null}
                 </div>
               )}
 
@@ -1921,11 +1938,15 @@ export default function EnrollmentPage() {
                 <button type="button" className="btn btn-secondary" onClick={() => setWizardOpen(false)}>
                   Cancel
                 </button>
-                {wizardStep < 5 ? (
+                {wizardStep === 1 && !wizardForm.student_record_id ? null : wizardStep < 5 ? (
                   <button
                     type="button"
                     className="btn btn-primary"
                     onClick={async () => {
+                      if (wizardStep === 1 && !wizardForm.student_record_id) {
+                        setWizardError('Please select a returning student using "Promote (Continuing)" or "Retain (Repeater)".');
+                        return;
+                      }
                       if (wizardStep === 2) {
                         if (!wizardForm.first_name || !wizardForm.last_name || !wizardForm.gender) {
                           setWizardError('First name, last name, and gender are required.');
