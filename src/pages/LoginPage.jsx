@@ -81,6 +81,29 @@ export default function LoginPage() {
     return <div style={styles.loadScreen}>Redirecting...</div>;
   }
 
+  async function resolveUsernameEmail(usernameInput) {
+    const { data: rpcEmail, error: rpcErr } = await supabase.rpc('resolve_login_email', {
+      p_identifier: usernameInput,
+    });
+
+    if (!rpcErr) {
+      return { email: rpcEmail ? normalizeEmail(rpcEmail) : '', failed: false };
+    }
+
+    if (rpcErr.code === 'PGRST202' || /could not find the function/i.test(rpcErr.message || '')) {
+      // Fallback only if resolve_login_email RPC has not yet been deployed to Supabase
+      const [{ data: adminRow }, { data: facultyRow }, { data: studentRow }] = await Promise.all([
+        supabase.from('admins').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
+        supabase.from('faculty').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
+        supabase.from('students').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
+      ]);
+      const found = adminRow?.email || facultyRow?.email || studentRow?.email;
+      return { email: found ? normalizeEmail(found) : '', failed: false };
+    }
+
+    return { email: '', failed: true };
+  }
+
   async function handleLogin(e) {
     e.preventDefault();
     setError('');
@@ -91,45 +114,18 @@ export default function LoginPage() {
 
     // If the input doesn't look like an email, treat it as a username
     if (!input.includes('@')) {
-      // Look up in admins table by username
-      const { data: adminRow } = await supabase
-        .from('admins')
-        .select('email')
-        .eq('username', input)
-        .limit(1)
-        .maybeSingle();
-
-      if (adminRow) {
-        loginEmail = normalizeEmail(adminRow.email);
-      } else {
-        // Look up in faculty table by username
-        const { data: facultyRow } = await supabase
-          .from('faculty')
-          .select('email')
-          .eq('username', input)
-          .limit(1)
-          .maybeSingle();
-
-        if (facultyRow) {
-          loginEmail = normalizeEmail(facultyRow.email);
-        } else {
-          // Look up in students table by username
-          const { data: studentRow } = await supabase
-            .from('students')
-            .select('email')
-            .eq('username', input)
-            .limit(1)
-            .maybeSingle();
-
-          if (studentRow) {
-            loginEmail = normalizeEmail(studentRow.email);
-          } else {
-            setError('No account found with that username.');
-            setLoading(false);
-            return;
-          }
-        }
+      const { email: resolved, failed } = await resolveUsernameEmail(input);
+      if (failed) {
+        setError('Unable to verify username right now. Please sign in with your email address.');
+        setLoading(false);
+        return;
       }
+      if (!resolved) {
+        setError('No account found with that username.');
+        setLoading(false);
+        return;
+      }
+      loginEmail = resolved;
     }
 
     if (!loginEmail) {
@@ -159,18 +155,18 @@ export default function LoginPage() {
     try {
       let targetEmail = input.includes('@') ? normalizeEmail(input) : '';
       if (!targetEmail) {
-        const [{ data: adm }, { data: fac }, { data: stu }] = await Promise.all([
-          supabase.from('admins').select('email').eq('username', input).limit(1).maybeSingle(),
-          supabase.from('faculty').select('email').eq('username', input).limit(1).maybeSingle(),
-          supabase.from('students').select('email').eq('username', input).limit(1).maybeSingle(),
-        ]);
-        const found = adm?.email || fac?.email || stu?.email;
-        if (!found) {
+        const { email: resolved, failed } = await resolveUsernameEmail(input);
+        if (failed) {
+          setResetStatus({ type: 'error', text: 'Unable to look up that username right now. Please enter your registered email address.' });
+          setResetSending(false);
+          return;
+        }
+        if (!resolved) {
           setResetStatus({ type: 'error', text: 'No account found with that username. Please enter your registered email or contact the Registrar.' });
           setResetSending(false);
           return;
         }
-        targetEmail = normalizeEmail(found);
+        targetEmail = resolved;
       }
 
       const { error: resetErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {

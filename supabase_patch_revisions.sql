@@ -673,7 +673,356 @@ BEGIN
     END LOOP;
 END $$;
 
-GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, postgres, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, postgres, service_role;
+-- 13. Role-Based Row-Level Security (RLS) Policies & Login Helper RPC
+-- Replaces all legacy permissive USING (true) policies with role-scoped access.
+CREATE OR REPLACE FUNCTION public.current_user_email()
+RETURNS TEXT
+LANGUAGE SQL
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT LOWER(TRIM(COALESCE(auth.jwt() ->> 'email', '')));
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF auth.uid() IS NULL OR to_regclass('public.admins') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1
+        FROM public.admins a
+        WHERE (a.user_id IS NOT NULL AND a.user_id = auth.uid())
+           OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(a.email, ''))) = public.current_user_email())
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_active_faculty()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF auth.uid() IS NULL OR to_regclass('public.faculty') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1
+        FROM public.faculty f
+        WHERE ((f.user_id IS NOT NULL AND f.user_id = auth.uid())
+            OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(f.email, ''))) = public.current_user_email()))
+          AND COALESCE(f.is_archived, FALSE) = FALSE
+          AND LOWER(COALESCE(f.employment_status, 'active')) NOT IN (
+              'archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'
+          )
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_active_student()
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF auth.uid() IS NULL OR to_regclass('public.students') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1
+        FROM public.students s
+        WHERE ((s.user_id IS NOT NULL AND s.user_id = auth.uid())
+            OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(s.email, ''))) = public.current_user_email()))
+          AND COALESCE(s.is_archived, FALSE) = FALSE
+          AND LOWER(COALESCE(s.status, 'active')) NOT IN (
+              'archived', 'inactive', 'dropped', 'transferred', 'transferred out'
+          )
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_own_student_record(p_student_record_id BIGINT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF p_student_record_id IS NULL OR auth.uid() IS NULL OR to_regclass('public.students') IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1
+        FROM public.students s
+        WHERE s.student_record_id = p_student_record_id
+          AND ((s.user_id IS NOT NULL AND s.user_id = auth.uid())
+            OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(s.email, ''))) = public.current_user_email()))
+          AND COALESCE(s.is_archived, FALSE) = FALSE
+          AND LOWER(COALESCE(s.status, 'active')) NOT IN (
+              'archived', 'inactive', 'dropped', 'transferred', 'transferred out'
+          )
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.resolve_login_email(p_identifier TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_ident TEXT := LOWER(TRIM(COALESCE(p_identifier, '')));
+    v_email TEXT;
+BEGIN
+    IF v_ident = '' OR POSITION('@' IN v_ident) > 0 THEN
+        RETURN NULL;
+    END IF;
+
+    IF to_regclass('public.admins') IS NOT NULL THEN
+        SELECT LOWER(TRIM(email)) INTO v_email
+        FROM public.admins
+        WHERE LOWER(TRIM(COALESCE(username, ''))) = v_ident
+          AND NULLIF(TRIM(COALESCE(email, '')), '') IS NOT NULL
+        LIMIT 1;
+        IF v_email IS NOT NULL THEN
+            RETURN v_email;
+        END IF;
+    END IF;
+
+    IF to_regclass('public.faculty') IS NOT NULL THEN
+        SELECT LOWER(TRIM(email)) INTO v_email
+        FROM public.faculty
+        WHERE LOWER(TRIM(COALESCE(username, ''))) = v_ident
+          AND NULLIF(TRIM(COALESCE(email, '')), '') IS NOT NULL
+        LIMIT 1;
+        IF v_email IS NOT NULL THEN
+            RETURN v_email;
+        END IF;
+    END IF;
+
+    IF to_regclass('public.students') IS NOT NULL THEN
+        SELECT LOWER(TRIM(email)) INTO v_email
+        FROM public.students
+        WHERE LOWER(TRIM(COALESCE(username, ''))) = v_ident
+          AND NULLIF(TRIM(COALESCE(email, '')), '') IS NOT NULL
+        LIMIT 1;
+        IF v_email IS NOT NULL THEN
+            RETURN v_email;
+        END IF;
+    END IF;
+
+    RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.current_user_email() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_active_faculty() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_active_student() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_own_student_record(BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.resolve_login_email(TEXT) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.current_user_email() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_active_faculty() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_active_student() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_own_student_record(BIGINT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.resolve_login_email(TEXT) TO anon, authenticated;
+
+-- Restrict anon privileges (zero write access; RLS yields 0 rows to anon)
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO postgres, service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO postgres, service_role;
+
+DO $$
+DECLARE
+    tbl TEXT;
+    pol RECORD;
+    ref_tables TEXT[] := ARRAY[
+        'school_years', 'quarters', 'shs_strands', 'sections', 'curriculums',
+        'subjects', 'schedules', 'scholarships', 'school_policies', 'school_settings'
+    ];
+    all_tables TEXT[] := ARRAY[
+        'admins', 'faculty', 'students', 'enrollments', 'student_finances',
+        'payments', 'grades', 'attendance', 'transcripts',
+        'school_years', 'quarters', 'shs_strands', 'sections', 'curriculums',
+        'subjects', 'schedules', 'scholarships', 'school_policies', 'school_settings'
+    ];
+BEGIN
+    FOREACH tbl IN ARRAY all_tables
+    LOOP
+        IF to_regclass('public.' || tbl) IS NOT NULL THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+            FOR pol IN
+                SELECT policyname
+                FROM pg_policies
+                WHERE schemaname = 'public' AND tablename = tbl
+            LOOP
+                EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, tbl);
+            END LOOP;
+        END IF;
+    END LOOP;
+
+    -- admins: Admins only
+    IF to_regclass('public.admins') IS NOT NULL THEN
+        CREATE POLICY admins_admin_all ON public.admins
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+    END IF;
+
+    -- faculty: Admins full access; individual faculty may read own profile row (for AuthContext status resolution)
+    IF to_regclass('public.faculty') IS NOT NULL THEN
+        CREATE POLICY faculty_admin_all ON public.faculty
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY faculty_self_select ON public.faculty
+            FOR SELECT TO authenticated
+            USING (
+                auth.uid() IS NOT NULL AND (
+                    (user_id IS NOT NULL AND user_id = auth.uid())
+                    OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(email, ''))) = public.current_user_email())
+                )
+            );
+    END IF;
+
+    -- students: Admins full access; active faculty SELECT & demographic UPDATE; students SELECT own row only
+    IF to_regclass('public.students') IS NOT NULL THEN
+        CREATE POLICY students_admin_all ON public.students
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY students_faculty_select ON public.students
+            FOR SELECT TO authenticated
+            USING (public.is_active_faculty());
+        CREATE POLICY students_faculty_update ON public.students
+            FOR UPDATE TO authenticated
+            USING (public.is_active_faculty())
+            WITH CHECK (public.is_active_faculty());
+        CREATE POLICY students_self_select ON public.students
+            FOR SELECT TO authenticated
+            USING (
+                auth.uid() IS NOT NULL AND (
+                    (user_id IS NOT NULL AND user_id = auth.uid())
+                    OR (public.current_user_email() <> '' AND LOWER(TRIM(COALESCE(email, ''))) = public.current_user_email())
+                )
+            );
+    END IF;
+
+    -- enrollments: Admins full; active faculty SELECT; active student SELECT own rows
+    IF to_regclass('public.enrollments') IS NOT NULL THEN
+        CREATE POLICY enrollments_admin_all ON public.enrollments
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY enrollments_faculty_select ON public.enrollments
+            FOR SELECT TO authenticated
+            USING (public.is_active_faculty());
+        CREATE POLICY enrollments_student_select_own ON public.enrollments
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- student_finances: Admins full; active student SELECT own ledger; faculty zero access
+    IF to_regclass('public.student_finances') IS NOT NULL THEN
+        CREATE POLICY student_finances_admin_all ON public.student_finances
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY student_finances_student_select_own ON public.student_finances
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- payments: Admins full; active student SELECT own receipts; faculty zero access
+    IF to_regclass('public.payments') IS NOT NULL THEN
+        CREATE POLICY payments_admin_all ON public.payments
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY payments_student_select_own ON public.payments
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- grades: Admins & active faculty full; active student SELECT own grades
+    IF to_regclass('public.grades') IS NOT NULL THEN
+        CREATE POLICY grades_admin_all ON public.grades
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY grades_faculty_all ON public.grades
+            FOR ALL TO authenticated
+            USING (public.is_active_faculty())
+            WITH CHECK (public.is_active_faculty());
+        CREATE POLICY grades_student_select_own ON public.grades
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- attendance: Admins & active faculty full; active student SELECT own attendance
+    IF to_regclass('public.attendance') IS NOT NULL THEN
+        CREATE POLICY attendance_admin_all ON public.attendance
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY attendance_faculty_all ON public.attendance
+            FOR ALL TO authenticated
+            USING (public.is_active_faculty())
+            WITH CHECK (public.is_active_faculty());
+        CREATE POLICY attendance_student_select_own ON public.attendance
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- transcripts: Admins full; active faculty SELECT; active student SELECT own transcripts
+    IF to_regclass('public.transcripts') IS NOT NULL THEN
+        CREATE POLICY transcripts_admin_all ON public.transcripts
+            FOR ALL TO authenticated
+            USING (public.is_admin())
+            WITH CHECK (public.is_admin());
+        CREATE POLICY transcripts_faculty_select ON public.transcripts
+            FOR SELECT TO authenticated
+            USING (public.is_active_faculty());
+        CREATE POLICY transcripts_student_select_own ON public.transcripts
+            FOR SELECT TO authenticated
+            USING (public.is_own_student_record(student_record_id));
+    END IF;
+
+    -- Academic & institutional configuration tables: Admins full CRUD; active portal users SELECT
+    FOREACH tbl IN ARRAY ref_tables
+    LOOP
+        IF to_regclass('public.' || tbl) IS NOT NULL THEN
+            EXECUTE format(
+                'CREATE POLICY %I ON public.%I FOR ALL TO authenticated USING (public.is_admin()) WITH CHECK (public.is_admin())',
+                tbl || '_admin_all', tbl
+            );
+            EXECUTE format(
+                'CREATE POLICY %I ON public.%I FOR SELECT TO authenticated USING (public.is_admin() OR public.is_active_faculty() OR public.is_active_student())',
+                tbl || '_portal_select', tbl
+            );
+        END IF;
+    END LOOP;
+END $$;
 
 NOTIFY pgrst, 'reload schema';

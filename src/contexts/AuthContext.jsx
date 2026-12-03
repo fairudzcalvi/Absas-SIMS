@@ -215,13 +215,25 @@ export function AuthProvider({ children }) {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
       resolveRole(session);
-      fetchAcademicInfo();
+      if (session) {
+        fetchAcademicInfo();
+      }
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setSession(session);
       resolveRole(session);
-      fetchAcademicInfo();
+      if (session) {
+        fetchAcademicInfo();
+      } else {
+        setSchoolYears([]);
+        setActiveSchoolYear(null);
+        setSelectedSchoolYear(null);
+        setActiveQuarter(null);
+        setSelectedQuarter(null);
+        setAvailableQuarters([]);
+        setAcademicPolicies([]);
+      }
     });
 
     return () => subscription.unsubscribe();
