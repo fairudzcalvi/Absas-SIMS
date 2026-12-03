@@ -736,6 +736,8 @@ BEGIN
 END $$;
 
 DO $$
+DECLARE
+    con_rec RECORD;
 BEGIN
     IF to_regclass('public.student_finances') IS NOT NULL THEN
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='student_finances' AND column_name='secondary_scholarship_id') THEN
@@ -753,6 +755,22 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='student_finances' AND column_name='discount_breakdown') THEN
             ALTER TABLE public.student_finances ADD COLUMN discount_breakdown JSONB;
         END IF;
+
+        -- Drop legacy single-column UNIQUE(student_record_id) so student_finances isolates per school year
+        FOR con_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+            WHERE c.conrelid = 'public.student_finances'::regclass
+              AND c.contype = 'u'
+              AND array_length(c.conkey, 1) = 1
+              AND a.attname = 'student_record_id'
+        LOOP
+            EXECUTE format('ALTER TABLE public.student_finances DROP CONSTRAINT IF EXISTS %I', con_rec.conname);
+        END LOOP;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_student_finances_student_sy_unique
+            ON public.student_finances (student_record_id, school_year_id) WHERE school_year_id IS NOT NULL;
     END IF;
 END $$;
 
@@ -834,6 +852,7 @@ BEGIN
     END IF;
 
     IF to_regclass('public.schedules') IS NOT NULL THEN
+        ALTER TABLE public.schedules DROP CONSTRAINT IF EXISTS schedules_day_of_week_check;
         ALTER TABLE public.schedules ALTER COLUMN day_of_week TYPE VARCHAR(100);
     END IF;
 

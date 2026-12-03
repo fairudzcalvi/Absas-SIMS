@@ -133,6 +133,7 @@ BEGIN
     END IF;
 
     IF to_regclass('public.schedules') IS NOT NULL THEN
+        ALTER TABLE public.schedules DROP CONSTRAINT IF EXISTS schedules_day_of_week_check;
         ALTER TABLE public.schedules ALTER COLUMN day_of_week TYPE VARCHAR(100);
     END IF;
 END $$;
@@ -469,6 +470,8 @@ END $$;
 
 -- 11. Live Data Cleanup, Safe Foreign Keys & Financial Status Sync
 DO $$
+DECLARE
+    con_rec RECORD;
 BEGIN
     -- Clean orphaned enrollments and deduplicate (student_record_id, school_year_id)
     IF to_regclass('public.enrollments') IS NOT NULL AND to_regclass('public.students') IS NOT NULL THEN
@@ -560,6 +563,19 @@ BEGIN
                    THEN 'partial'
                ELSE 'unpaid'
            END;
+
+        -- Drop any legacy single-column UNIQUE(student_record_id) so student_finances isolates per school year
+        FOR con_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+            WHERE c.conrelid = 'public.student_finances'::regclass
+              AND c.contype = 'u'
+              AND array_length(c.conkey, 1) = 1
+              AND a.attname = 'student_record_id'
+        LOOP
+            EXECUTE format('ALTER TABLE public.student_finances DROP CONSTRAINT IF EXISTS %I', con_rec.conname);
+        END LOOP;
 
         BEGIN
             CREATE UNIQUE INDEX IF NOT EXISTS idx_student_finances_student_sy_unique

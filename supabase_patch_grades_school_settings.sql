@@ -51,8 +51,7 @@ ON CONFLICT (id) DO NOTHING;
 
 ALTER TABLE school_settings ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Allow all access to school_settings" ON school_settings;
-CREATE POLICY "Allow all access to school_settings" ON school_settings
-    FOR ALL TO public USING (true) WITH CHECK (true);
+-- Role-based RLS policies for school_settings are applied by supabase_patch_revisions.sql
 
 -- ----------------------------------------------------------------------------
 -- 2. grades  (multi-year partitioning)
@@ -116,8 +115,7 @@ BEGIN
     IF to_regclass('public.grades') IS NOT NULL THEN
         ALTER TABLE public.grades ENABLE ROW LEVEL SECURITY;
         DROP POLICY IF EXISTS "Allow all access to grades" ON public.grades;
-        CREATE POLICY "Allow all access to grades" ON public.grades
-            FOR ALL TO public USING (true) WITH CHECK (true);
+        -- Role-based RLS policies for grades are applied by supabase_patch_revisions.sql
     END IF;
 END $$;
 

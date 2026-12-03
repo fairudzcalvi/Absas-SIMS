@@ -74,7 +74,16 @@ function stripSqlComments(sql) {
     .replace(/--.*$/gm, '');
 }
 
-// 1. Static SQL audit for both migration files
+// 1. Static SQL audit for migration & patch files
+const patchGradesPath = path.join(root, 'supabase_patch_grades_school_settings.sql');
+if (fs.existsSync(patchGradesPath)) {
+  const sql = stripSqlComments(fs.readFileSync(patchGradesPath, 'utf8'));
+  check('supabase_patch_grades_school_settings.sql: contains zero permissive USING (true) / WITH CHECK (true) clauses', () => {
+    assert.ok(!/USING\s*\(\s*true\s*\)/i.test(sql), 'Found permissive USING (true)');
+    assert.ok(!/WITH\s+CHECK\s*\(\s*true\s*\)/i.test(sql), 'Found permissive WITH CHECK (true)');
+  });
+}
+
 for (const fileName of ['supabase_complete_migration.sql', 'supabase_patch_revisions.sql']) {
   const filePath = path.join(root, fileName);
   const rawSql = fs.readFileSync(filePath, 'utf8');
