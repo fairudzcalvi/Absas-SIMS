@@ -1,8 +1,22 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { DEPED_CURRICULUM, SHS_STRAND_SUBJECTS } from '../utils/curriculum';
+import {
+  fetchSubjectRegistry,
+  saveSubjectRegistry,
+  filterSubjectsForSy,
+  isSubjectUsedInOtherSy,
+} from '../utils/subjectSyRegistry';
 
 /* ── Icons ─────────────────────────────────────────────── */
+function IcoCopy() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
 function IcoBook() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -177,14 +191,22 @@ function StatusBadge({ status }) {
 
 /* ── Main Page ─────────────────────────────────────────── */
 export default function SubjectsPage() {
-  const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
+  const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
 
   /* ── State ── */
   const [curriculums, setCurriculums]       = useState([]);
-  const [subjects, setSubjects]             = useState([]);
+  const [allSubjects, setAllSubjects]       = useState([]);
+  const [subjectRegistry, setSubjectRegistry] = useState({});
   const [loadingCurr, setLoadingCurr]       = useState(true);
   const [loadingSubj, setLoadingSubj]       = useState(true);
+  const [cloningSubjects, setCloningSubjects] = useState(false);
+  const [copyNotice, setCopyNotice]         = useState('');
+
+  const subjects = useMemo(
+    () => filterSubjectsForSy(allSubjects, subjectRegistry, currentSy),
+    [allSubjects, subjectRegistry, currentSy]
+  );
 
   // Active curriculum tab & grade sub-tab
   const [activeCurrId, setActiveCurrId]     = useState(null); // null = "All"
@@ -233,7 +255,7 @@ export default function SubjectsPage() {
     setLoadingCurr(false);
   }, [supabase]);
 
-  /* ── Fetch subjects ── */
+  /* ── Fetch subjects + S.Y. registry ── */
   const fetchSubjects = useCallback(async () => {
     setLoadingSubj(true);
     let { data, error } = await supabase
@@ -249,14 +271,17 @@ export default function SubjectsPage() {
         .order('subject_name', { ascending: true });
       data = fb.data;
     }
-    setSubjects(data ?? []);
+    const rawSubjs = data ?? [];
+    const registry = await fetchSubjectRegistry(supabase, rawSubjs);
+    setAllSubjects(rawSubjs);
+    setSubjectRegistry(registry);
     setLoadingSubj(false);
   }, [supabase]);
 
   // eslint-disable-next-line react-hooks/set-state-in-effect -- data fetch on mount/dependency change
   useEffect(() => { fetchCurriculums(); }, [fetchCurriculums]);
-  // eslint-disable-next-line react-hooks/set-state-in-effect -- data fetch on mount/dependency change
-  useEffect(() => { fetchSubjects(); }, [fetchSubjects]);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- data fetch on mount/S.Y. change
+  useEffect(() => { fetchSubjects(); }, [fetchSubjects, currentSy?.id]);
 
   /* ── Derived: active curriculum object ── */
   const activeCurriculum = useMemo(
@@ -300,12 +325,20 @@ export default function SubjectsPage() {
 
   /* ── Subject form helpers ── */
   function openAddSubject() {
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Switch back to the Active School Year before adding subjects.`);
+      return;
+    }
     setEditSubj(null);
     setSubjForm({ ...EMPTY_SUBJECT_FORM, curriculum_id: activeCurrId ?? '' });
     setSubjError('');
     setSubjModal(true);
   }
   function openEditSubject(item) {
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Switch back to the Active School Year before editing subjects.`);
+      return;
+    }
     setEditSubj(item);
     const cleanSemester = VALID_SEMESTERS.includes(item.semester) ? item.semester : '';
     setSubjForm({
@@ -330,6 +363,10 @@ export default function SubjectsPage() {
 
   async function handleSaveSubject(e) {
     e.preventDefault();
+    if (isHistoricalYear) {
+      setSubjError(`Cannot modify subjects while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
     if (!subjForm.subject_name.trim()) { setSubjError('Subject name is required.'); return; }
     if (!subjForm.curriculum_id) { setSubjError('Please select a curriculum.'); return; }
     if (!subjForm.grade_level) { setSubjError('Please select a grade level.'); return; }
@@ -348,7 +385,7 @@ export default function SubjectsPage() {
       (s.subject_name ?? '').trim().toLowerCase() === subjForm.subject_name.trim().toLowerCase()
     );
     if (dup) {
-      setSubjError(`"${subjForm.subject_name.trim()}" already exists for Grade ${gradeNum} in this curriculum.`);
+      setSubjError(`"${subjForm.subject_name.trim()}" already exists for Grade ${gradeNum} in S.Y. ${currentSy?.year_label || 'Active'}.`);
       return;
     }
 
@@ -364,30 +401,152 @@ export default function SubjectsPage() {
       status:        subjForm.status,
     };
 
-    const runSave = async (obj) => {
+    try {
       if (editSubj) {
-        return await supabase.from('subjects').update(obj).eq('subject_id', editSubj.subject_id);
+        const { error } = await supabase.from('subjects').update(corePayload).eq('subject_id', editSubj.subject_id);
+        if (error) throw error;
+      } else {
+        const syKey = currentSy?.id ? String(currentSy.id) : '';
+        const existingGlobal = allSubjects.find(s =>
+          (s.curriculum_id === corePayload.curriculum_id &&
+            Number(s.grade_level) === gradeNum &&
+            (s.subject_name ?? '').trim().toLowerCase() === corePayload.subject_name.toLowerCase()) ||
+          (corePayload.subject_code && (s.subject_code ?? '').trim().toLowerCase() === corePayload.subject_code.toLowerCase())
+        );
+
+        let attachedId = existingGlobal?.subject_id || null;
+        if (!attachedId) {
+          const { data: inserted, error: insErr } = await supabase
+            .from('subjects')
+            .insert([corePayload])
+            .select()
+            .single();
+          if (insErr) throw insErr;
+          attachedId = inserted?.subject_id;
+        }
+
+        if (syKey && attachedId) {
+          const nextReg = {
+            ...subjectRegistry,
+            [syKey]: Array.from(new Set([...(subjectRegistry[syKey] || []), String(attachedId)])),
+          };
+          await saveSubjectRegistry(supabase, nextReg);
+        }
       }
-      return await supabase.from('subjects').insert([obj]);
-    };
 
-    const { error } = await runSave(corePayload);
-    if (error) { setSubjError(error.message); setSubjSaving(false); return; }
-
-    setSubjSaving(false);
-    setSubjModal(false);
-    fetchSubjects();
+      setSubjSaving(false);
+      setSubjModal(false);
+      fetchSubjects();
+    } catch (err) {
+      setSubjError(err.message || 'Failed to save subject.');
+      setSubjSaving(false);
+    }
   }
 
   async function handleDeleteSubject() {
     if (!deleteSubj) return;
-    const { error } = await supabase.from('subjects').delete().eq('subject_id', deleteSubj.subject_id);
-    if (error) {
-      alert(`Failed to delete subject: ${error.message}`);
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Cannot remove subjects while viewing archived S.Y. ${currentSy?.year_label}.`);
+      setDeleteSubj(null);
       return;
     }
+
+    const syKey = currentSy?.id ? String(currentSy.id) : '';
+    const nextReg = { ...subjectRegistry };
+    if (syKey) {
+      nextReg[syKey] = (nextReg[syKey] || []).filter(id => String(id) !== String(deleteSubj.subject_id));
+      try {
+        await saveSubjectRegistry(supabase, nextReg);
+      } catch (regErr) {
+        alert(`Failed to update S.Y. subject assignment: ${regErr.message}`);
+        return;
+      }
+    }
+
+    if (!syKey || !isSubjectUsedInOtherSy(deleteSubj.subject_id, nextReg, syKey)) {
+      const { error } = await supabase.from('subjects').delete().eq('subject_id', deleteSubj.subject_id);
+      if (error) {
+        alert(`Failed to delete subject: ${error.message}`);
+        return;
+      }
+    }
+
     setDeleteSubj(null);
     fetchSubjects();
+  }
+
+  async function handleCopySubjectsFromPreviousSy() {
+    if (!currentSy?.id) return;
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Switch back to the Active School Year before copying subjects.`);
+      return;
+    }
+    setCloningSubjects(true);
+    setCopyNotice('');
+    try {
+      const { data: allSys } = await supabase
+        .from('school_years')
+        .select('id, year_label')
+        .neq('id', currentSy.id)
+        .order('year_label', { ascending: false });
+
+      const currentLabel = currentSy.year_label || '';
+      const priorSys = (allSys || []).filter(sy => (sy.year_label || '') < currentLabel);
+      const prevSy =
+        priorSys.find(sy => (subjectRegistry[String(sy.id)] || []).length > 0) ||
+        priorSys[0] ||
+        null;
+
+      if (!prevSy) {
+        setCopyNotice('No previous school year found to copy subjects from.');
+        setCloningSubjects(false);
+        return;
+      }
+
+      const prevIds = new Set((subjectRegistry[String(prevSy.id)] || []).map(String));
+      const sourceSubjects = allSubjects.filter(
+        s => prevIds.has(String(s.subject_id)) && (s.status || 'Active').toLowerCase() === 'active'
+      );
+
+      if (sourceSubjects.length === 0) {
+        setCopyNotice(`No active subjects found in S.Y. ${prevSy.year_label} to copy.`);
+        setCloningSubjects(false);
+        return;
+      }
+
+      const syKey = String(currentSy.id);
+      const existingIds = new Set((subjectRegistry[syKey] || []).map(String));
+      const existingKeys = new Set(
+        subjects.map(s => `${s.curriculum_id || ''}::${s.grade_level || ''}::${(s.subject_name || '').trim().toLowerCase()}`)
+      );
+
+      const addedIds = [];
+      for (const s of sourceSubjects) {
+        const sIdStr = String(s.subject_id);
+        const key = `${s.curriculum_id || ''}::${s.grade_level || ''}::${(s.subject_name || '').trim().toLowerCase()}`;
+        if (!existingIds.has(sIdStr) && !existingKeys.has(key)) {
+          existingIds.add(sIdStr);
+          existingKeys.add(key);
+          addedIds.push(sIdStr);
+        }
+      }
+
+      if (addedIds.length === 0) {
+        setCopyNotice(`All active subjects from S.Y. ${prevSy.year_label} are already in S.Y. ${currentSy.year_label}.`);
+      } else {
+        const nextReg = {
+          ...subjectRegistry,
+          [syKey]: Array.from(existingIds),
+        };
+        await saveSubjectRegistry(supabase, nextReg);
+        setSubjectRegistry(nextReg);
+        setCopyNotice(`Copied ${addedIds.length} active subject(s) from S.Y. ${prevSy.year_label} into S.Y. ${currentSy.year_label}.`);
+      }
+    } catch (err) {
+      setCopyNotice(`Failed to copy subjects: ${err.message}`);
+    } finally {
+      setCloningSubjects(false);
+    }
   }
 
   /* ── Batch Add Subjects helpers ── */
@@ -398,6 +557,10 @@ export default function SubjectsPage() {
   }, [curriculums, batchCurrId]);
 
   function openBatchModal() {
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Switch back to the Active School Year before batch-adding subjects.`);
+      return;
+    }
     const defaultCurr = activeCurrId || curriculums.find(c => c.is_active)?.id || (curriculums[0]?.id ?? '');
     const currObj = curriculums.find(c => c.id === defaultCurr);
     const defaultGrade = activeGrade ? String(activeGrade) : (currObj ? String(currObj.grade_level_start) : '7');
@@ -499,6 +662,10 @@ export default function SubjectsPage() {
 
   async function handleBatchSave(e) {
     if (e) e.preventDefault();
+    if (isHistoricalYear) {
+      setBatchError(`Cannot add subjects while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
     setBatchError('');
     setBatchNotice('');
 
@@ -532,6 +699,7 @@ export default function SubjectsPage() {
 
     const seenInBatch = new Set();
     const toInsert = [];
+    const existingAttachIds = [];
     let skippedBatchDuplicates = 0;
     let skippedDbDuplicates = 0;
 
@@ -543,14 +711,26 @@ export default function SubjectsPage() {
       }
       seenInBatch.add(key);
 
-      const existsInDb = subjects.some(s =>
+      const existsInCurrentSy = subjects.some(s =>
         s.curriculum_id === batchCurrId &&
         s.grade_level === Number(row.grade_level) &&
         (s.subject_name ?? '').trim().toLowerCase() === row.subject_name.trim().toLowerCase()
       );
 
-      if (existsInDb) {
+      if (existsInCurrentSy) {
         skippedDbDuplicates++;
+        continue;
+      }
+
+      const globalMatch = allSubjects.find(s =>
+        (s.curriculum_id === batchCurrId &&
+          Number(s.grade_level) === Number(row.grade_level) &&
+          (s.subject_name ?? '').trim().toLowerCase() === row.subject_name.trim().toLowerCase()) ||
+        (row.subject_code?.trim() && (s.subject_code ?? '').trim().toLowerCase() === row.subject_code.trim().toLowerCase())
+      );
+
+      if (globalMatch?.subject_id) {
+        existingAttachIds.push(String(globalMatch.subject_id));
         continue;
       }
 
@@ -565,7 +745,7 @@ export default function SubjectsPage() {
       });
     }
 
-    if (toInsert.length === 0) {
+    if (toInsert.length === 0 && existingAttachIds.length === 0) {
       const parts = [];
       if (skippedDbDuplicates > 0) parts.push(`${skippedDbDuplicates} subject(s) already exist in this curriculum and grade`);
       if (skippedBatchDuplicates > 0) parts.push(`${skippedBatchDuplicates} duplicate(s) within the table`);
@@ -576,30 +756,55 @@ export default function SubjectsPage() {
     }
 
     setBatchSaving(true);
-    let resolvedStrandId = null;
-    if (batchStrand) {
-      const { data: strandMatch } = await supabase
-        .from('shs_strands')
-        .select('id, strand_code')
-        .ilike('strand_code', `${batchStrand}%`)
-        .limit(1)
-        .maybeSingle();
-      resolvedStrandId = strandMatch?.id || null;
+    let insertedRows = [];
+    if (toInsert.length > 0) {
+      let resolvedStrandId = null;
+      if (batchStrand) {
+        const { data: strandMatch } = await supabase
+          .from('shs_strands')
+          .select('id, strand_code')
+          .ilike('strand_code', `${batchStrand}%`)
+          .limit(1)
+          .maybeSingle();
+        resolvedStrandId = strandMatch?.id || null;
+      }
+
+      const insertWithExtras = resolvedStrandId
+        ? toInsert.map(r => (Number(r.grade_level) >= 11 ? { ...r, strand_id: resolvedStrandId } : r))
+        : toInsert;
+
+      let res = await supabase.from('subjects').insert(insertWithExtras).select();
+      if (res.error && resolvedStrandId && /strand_id|column|schema cache|42703/i.test(res.error.message || res.error.code || '')) {
+        res = await supabase.from('subjects').insert(toInsert).select();
+      }
+
+      if (res.error) {
+        setBatchError(res.error.message);
+        setBatchSaving(false);
+        return;
+      }
+      insertedRows = res.data ?? [];
     }
 
-    const insertWithExtras = resolvedStrandId
-      ? toInsert.map(r => (Number(r.grade_level) >= 11 ? { ...r, strand_id: resolvedStrandId } : r))
-      : toInsert;
-
-    let { error } = await supabase.from('subjects').insert(insertWithExtras);
-    if (error && resolvedStrandId && /strand_id|column|schema cache|42703/i.test(error.message || error.code || '')) {
-      ({ error } = await supabase.from('subjects').insert(toInsert));
-    }
-
-    if (error) {
-      setBatchError(error.message);
-      setBatchSaving(false);
-      return;
+    if (currentSy?.id) {
+      const newIds = [
+        ...existingAttachIds,
+        ...insertedRows.map(r => String(r.subject_id)).filter(Boolean),
+      ];
+      if (newIds.length > 0) {
+        const syKey = String(currentSy.id);
+        const nextReg = {
+          ...subjectRegistry,
+          [syKey]: Array.from(new Set([...(subjectRegistry[syKey] || []), ...newIds])),
+        };
+        try {
+          await saveSubjectRegistry(supabase, nextReg);
+        } catch (regErr) {
+          setBatchError(regErr.message);
+          setBatchSaving(false);
+          return;
+        }
+      }
     }
 
     setBatchSaving(false);
@@ -612,11 +817,16 @@ export default function SubjectsPage() {
 
   /* ── Curriculum management helpers ── */
   function openAddCurriculum() {
+    if (isHistoricalYear) return;
     setEditCurr(null);
     setCurrForm(EMPTY_CURRICULUM_FORM);
     setCurrError('');
   }
   function openEditCurriculum(c) {
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Switch back to the Active School Year before editing curriculums.`);
+      return;
+    }
     setEditCurr(c);
     setCurrForm({
       name:              c.name,
@@ -632,6 +842,10 @@ export default function SubjectsPage() {
 
   async function handleSaveCurriculum(e) {
     e.preventDefault();
+    if (isHistoricalYear) {
+      setCurrError(`Cannot modify curriculums while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
     if (!currForm.name.trim() || !currForm.code.trim()) {
       setCurrError('Name and code are required.');
       return;
@@ -669,6 +883,11 @@ export default function SubjectsPage() {
 
   async function handleDeleteCurriculum() {
     if (!deleteCurr) return;
+    if (isHistoricalYear) {
+      alert(`Read-Only Mode: Cannot delete curriculums while viewing archived S.Y. ${currentSy?.year_label}.`);
+      setDeleteCurr(null);
+      return;
+    }
     const { error } = await supabase.from('curriculums').delete().eq('id', deleteCurr.id);
     if (error) {
       alert(`Failed to delete curriculum: ${error.message}`);
@@ -712,9 +931,14 @@ export default function SubjectsPage() {
             boxShadow: '0 2px 6px rgba(139,0,0,0.15)',
           }}>
             <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : activeSchoolYear?.year_label ? `S.Y. ${activeSchoolYear.year_label}` : 'S.Y. 2025-2026'}</span>
-            {activeQuarter && (
+            {!isHistoricalYear && (selectedQuarter || activeQuarter) && (
               <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
-                {activeQuarter.quarter_name}
+                {(selectedQuarter || activeQuarter).quarter_name}
+              </span>
+            )}
+            {isHistoricalYear && (
+              <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
+                Archived (Locked)
               </span>
             )}
           </div>
@@ -723,6 +947,16 @@ export default function SubjectsPage() {
       </div>
 
       <div className="content-area">
+        {isHistoricalYear && (
+          <div style={{ background: '#fffbe6', border: '1px solid #ffe58f', color: '#873800', padding: '10px 14px', borderRadius: '8px', marginBottom: '14px', fontSize: '13px', fontWeight: '500' }}>
+            Read-Only Historical Mode: Subject catalog for S.Y. {currentSy?.year_label} is locked. Switch back to the Active S.Y. to add, edit, copy, or remove subjects.
+          </div>
+        )}
+        {copyNotice && (
+          <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#166534', padding: '10px 14px', borderRadius: '8px', marginBottom: '14px', fontSize: '13px', fontWeight: '500' }}>
+            {copyNotice}
+          </div>
+        )}
 
         {/* Stat Cards */}
         <div className="stats-grid">
@@ -866,10 +1100,14 @@ export default function SubjectsPage() {
                           <td style={{ whiteSpace: 'nowrap' }}>Gr. {c.grade_level_start}–{c.grade_level_end}</td>
                           <td><StatusBadge status={c.is_active ? 'Active' : 'Inactive'} /></td>
                           <td>
-                            <div style={{ display: 'flex', gap: '6px' }}>
-                              <button className="btn btn-secondary btn-sm" onClick={() => openEditCurriculum(c)} title="Edit"><IcoEdit /></button>
-                              <button className="btn btn-danger btn-sm" onClick={() => setDeleteCurr(c)} title="Delete"><IcoTrash /></button>
-                            </div>
+                            {!isHistoricalYear ? (
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                <button className="btn btn-secondary btn-sm" onClick={() => openEditCurriculum(c)} title="Edit"><IcoEdit /></button>
+                                <button className="btn btn-danger btn-sm" onClick={() => setDeleteCurr(c)} title="Delete"><IcoTrash /></button>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: '11px', color: '#888' }}>Locked</span>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -881,7 +1119,7 @@ export default function SubjectsPage() {
               {/* Add / Edit curriculum form */}
               <div style={{ flex: '1 1 280px', minWidth: '240px' }}>
                 <h4 style={{ margin: '0 0 12px', fontSize: '13px', fontWeight: '700', color: '#333' }}>
-                  {editCurr ? `Editing: ${editCurr.name}` : 'Add New Curriculum'}
+                  {isHistoricalYear ? 'Locked in Historical View' : editCurr ? `Editing: ${editCurr.name}` : 'Add New Curriculum'}
                 </h4>
                 <form onSubmit={handleSaveCurriculum}>
                   {currError && <p style={{ color: '#dc3545', fontSize: '13px', marginBottom: '10px' }}>{currError}</p>}
@@ -922,7 +1160,7 @@ export default function SubjectsPage() {
                     </label>
                   </div>
                   <div style={{ display: 'flex', gap: '8px' }}>
-                    <button type="submit" className="btn btn-primary" disabled={currSaving} style={{ fontSize: '13px' }}>
+                    <button type="submit" className="btn btn-primary" disabled={currSaving || isHistoricalYear} style={{ fontSize: '13px' }}>
                       {currSaving ? 'Saving...' : editCurr ? 'Save Changes' : 'Add Curriculum'}
                     </button>
                     {editCurr && (
@@ -1041,12 +1279,27 @@ export default function SubjectsPage() {
                   >x</button>
                 )}
               </div>
-              <button className="btn btn-secondary" onClick={openBatchModal} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <IcoList /> Batch Add Subjects
-              </button>
-              <button className="btn btn-primary" onClick={openAddSubject}>
-                <IcoAdd /> Add Subject
-              </button>
+              {!isHistoricalYear && subjects.length === 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={cloningSubjects}
+                  onClick={handleCopySubjectsFromPreviousSy}
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <IcoCopy /> {cloningSubjects ? 'Copying...' : 'Copy Subjects from Previous S.Y.'}
+                </button>
+              )}
+              {!isHistoricalYear && (
+                <>
+                  <button className="btn btn-secondary" onClick={openBatchModal} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <IcoList /> Batch Add Subjects
+                  </button>
+                  <button className="btn btn-primary" onClick={openAddSubject}>
+                    <IcoAdd /> Add Subject
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -1069,10 +1322,29 @@ export default function SubjectsPage() {
                 ) : filteredSubjects.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="empty-message">
-                      {activeCurrId ? 'No subjects found for this curriculum.' : 'No subjects found.'}
-                      <button className="btn btn-primary" onClick={openAddSubject} style={{ marginLeft: '12px', padding: '5px 12px', fontSize: '12px' }}>
-                        <IcoAdd /> Add Subject
-                      </button>
+                      {subjects.length === 0
+                        ? `No subjects configured for S.Y. ${currentSy?.year_label || 'Active'} yet.`
+                        : activeCurrId
+                          ? 'No subjects found for this curriculum.'
+                          : 'No subjects found.'}
+                      {!isHistoricalYear && (
+                        <div style={{ display: 'inline-flex', gap: '8px', flexWrap: 'wrap', marginLeft: '12px' }}>
+                          {subjects.length === 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              disabled={cloningSubjects}
+                              onClick={handleCopySubjectsFromPreviousSy}
+                              style={{ padding: '5px 12px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                            >
+                              <IcoCopy /> {cloningSubjects ? 'Copying...' : 'Copy from Previous School Year'}
+                            </button>
+                          )}
+                          <button className="btn btn-primary" onClick={openAddSubject} style={{ padding: '5px 12px', fontSize: '12px' }}>
+                            <IcoAdd /> Add Subject
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -1096,10 +1368,14 @@ export default function SubjectsPage() {
                       <td style={{ maxWidth: '240px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.description ?? '—'}</td>
                       <td><StatusBadge status={s.status} /></td>
                       <td>
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <button className="btn btn-secondary btn-sm" onClick={() => openEditSubject(s)} title="Edit"><IcoEdit /></button>
-                          <button className="btn btn-danger btn-sm" onClick={() => setDeleteSubj(s)} title="Delete"><IcoTrash /></button>
-                        </div>
+                        {!isHistoricalYear ? (
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <button className="btn btn-secondary btn-sm" onClick={() => openEditSubject(s)} title="Edit"><IcoEdit /></button>
+                            <button className="btn btn-danger btn-sm" onClick={() => setDeleteSubj(s)} title="Delete"><IcoTrash /></button>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: '11px', color: '#888' }}>Locked</span>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -1217,7 +1493,10 @@ export default function SubjectsPage() {
             </div>
             <div className="modal-body">
               <p style={{ fontSize: '15px', color: '#444' }}>
-                Delete <strong>{deleteSubj.subject_name}</strong>? This cannot be undone.
+                Remove <strong>{deleteSubj.subject_name}</strong> from S.Y. {currentSy?.year_label || 'Active'}?
+                {isSubjectUsedInOtherSy(deleteSubj.subject_id, subjectRegistry, currentSy?.id)
+                  ? ' Historical records in prior school years will remain preserved.'
+                  : ' This cannot be undone.'}
               </p>
             </div>
             <div className="modal-footer">

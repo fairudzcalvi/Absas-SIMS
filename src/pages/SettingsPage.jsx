@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { fetchFeeMatrix, saveFeeMatrix, DEFAULT_FEES } from '../utils/feeMatrix';
 import { cleanSectionName } from '../utils/formatters';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
+import { fetchSubjectRegistry, saveSubjectRegistry } from '../utils/subjectSyRegistry';
 
 /* ── Icons ─────────────────────────────────────────────── */
 function IcoSettings() {
@@ -463,7 +464,7 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
       }
 
       // Transition Students & Faculty so prior-year records move to Archived until enrolled/restored in the new active S.Y.
-      const [enrRes, stuRes, schedRes, secRes, facRes] = await Promise.all([
+      const [enrRes, stuRes, schedRes, secRes, facRes, subjRes] = await Promise.all([
         supabase
           .from('enrollments')
           .select('student_record_id, enrollment_status, created_at')
@@ -488,6 +489,9 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         supabase
           .from('faculty')
           .select('faculty_record_id, faculty_id, email, first_name, last_name, employment_status, is_archived'),
+        supabase
+          .from('subjects')
+          .select('subject_id'),
       ]);
 
       const latestEnr = new Map();
@@ -551,6 +555,22 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
       if (facToActivate.length > 0) {
         const err = await batchUpdateStatus('faculty', 'faculty_record_id', facToActivate, { is_archived: false, employment_status: 'Active' });
         if (err) transitionErrors.push(`Faculty restore: ${err.message}`);
+      }
+
+      // Isolate Subject catalog for the new S.Y.: retain prior S.Y. subjects and initialize target S.Y. cleanly
+      try {
+        const allSubjIds = (subjRes?.data ?? []).map(s => String(s.subject_id)).filter(Boolean);
+        const currentReg = await fetchSubjectRegistry(supabase, subjRes?.data ?? []);
+        const nextReg = { ...currentReg };
+        if (prevActive?.id && !Object.hasOwn(nextReg, String(prevActive.id))) {
+          nextReg[String(prevActive.id)] = allSubjIds;
+        }
+        if (!Object.hasOwn(nextReg, String(syId))) {
+          nextReg[String(syId)] = [];
+        }
+        await saveSubjectRegistry(supabase, nextReg);
+      } catch (subjRegErr) {
+        transitionErrors.push(`Subjects S.Y. setup: ${subjRegErr.message}`);
       }
 
       await fetchData();

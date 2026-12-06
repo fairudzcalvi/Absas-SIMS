@@ -180,12 +180,14 @@ export default function StudentsPage() {
   const [sections, setSections] = useState([]);
   const [strands, setStrands] = useState([]);
   const [scholarships, setScholarships] = useState([]);
+  const [schoolYears, setSchoolYears] = useState([]);
   const [loading, setLoading] = useState(true);
   const [dbNotice, setDbNotice] = useState('');
 
   // Filters
   const [gradeFilter, setGradeFilter] = useState('');
   const [genderFilter, setGenderFilter] = useState('');
+  const [syFilter, setSyFilter] = useState('');
   const [statusTab, setStatusTab] = useState('active'); // 'active' | 'archived' | 'all'
   const [search, setSearch] = useState('');
 
@@ -207,12 +209,17 @@ export default function StudentsPage() {
     setDbNotice('');
 
     try {
-      // 1. Fetch Students + Enrollments for selected S.Y.
-      const [stuRes, enrRes, secRes, strRes, schRes] = await Promise.all([
+      // 1. Fetch Students + All Enrollments + School Years
+      const [stuRes, enrRes, syRes, secRes, strRes, schRes] = await Promise.all([
         supabase.from('students').select('*').order('created_at', { ascending: false }),
-        currentSy?.id
-          ? supabase.from('enrollments').select('id, student_record_id, grade_level, section_id, strand_id, scholarship_id, secondary_scholarship_id, enrollment_type, enrollment_status, created_at').eq('school_year_id', currentSy.id).order('created_at', { ascending: false })
-          : Promise.resolve({ data: [], error: null }),
+        supabase
+          .from('enrollments')
+          .select('id, student_record_id, school_year_id, grade_level, section_id, strand_id, scholarship_id, secondary_scholarship_id, enrollment_type, enrollment_status, created_at')
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('school_years')
+          .select('id, year_label, is_active, start_date')
+          .order('year_label', { ascending: false }),
         (() => {
           let secQuery = supabase
             .from('sections')
@@ -225,20 +232,75 @@ export default function StudentsPage() {
         supabase.from('scholarships').select('id, name, code, discount_type, discount_value, is_active').order('name', { ascending: true }),
       ]);
 
+      const syList = syRes.data ?? [];
+      setSchoolYears(syList);
+      const syLabelById = new Map(syList.map(y => [String(y.id), y.year_label]));
+
       if (stuRes.error) {
         setDbNotice(stuRes.error.message);
         setStudents([]);
       } else {
+        const allEnrs = enrRes.data ?? [];
+        const stuSyMeta = new Map();
+        for (const e of allEnrs) {
+          if (!e.student_record_id) continue;
+          const syId = e.school_year_id ? String(e.school_year_id) : '';
+          const syLabel = syId ? (syLabelById.get(syId) || '') : '';
+          if (!stuSyMeta.has(e.student_record_id)) {
+            stuSyMeta.set(e.student_record_id, {
+              syIds: new Set(),
+              syLabels: new Set(),
+              gradSyId: '',
+              gradSyLabel: '',
+              latestSyId: '',
+              latestSyLabel: '',
+            });
+          }
+          const meta = stuSyMeta.get(e.student_record_id);
+          if (syId) meta.syIds.add(syId);
+          if (syLabel) meta.syLabels.add(syLabel);
+          if ((e.enrollment_status || '').toLowerCase() === 'graduated' && !meta.gradSyId && syId) {
+            meta.gradSyId = syId;
+            meta.gradSyLabel = syLabel;
+          }
+          if (syId && (!meta.latestSyLabel || (syLabel && syLabel > meta.latestSyLabel))) {
+            meta.latestSyId = syId;
+            meta.latestSyLabel = syLabel;
+          }
+        }
+
+        const attachSyMeta = (s) => {
+          const meta = stuSyMeta.get(s.student_record_id);
+          const labels = new Set(meta ? Array.from(meta.syLabels) : []);
+          const ids = new Set(meta ? Array.from(meta.syIds) : []);
+          const isGrad = (s.status || '').toLowerCase() === 'graduated';
+          if (isGrad && s.last_school_year) {
+            labels.add(String(s.last_school_year).trim());
+            const matchedSy = syList.find(y => y.year_label === String(s.last_school_year).trim());
+            if (matchedSy?.id) ids.add(String(matchedSy.id));
+          }
+          const recordSyLabel = (isGrad ? (meta?.gradSyLabel || s.last_school_year) : '') || meta?.latestSyLabel || '';
+          return {
+            ...s,
+            _syIds: Array.from(ids),
+            _syLabels: Array.from(labels),
+            _recordSyLabel: recordSyLabel,
+          };
+        };
+
+        const syEnrs = currentSy?.id
+          ? allEnrs.filter(e => String(e.school_year_id) === String(currentSy.id))
+          : [];
         const sySecs = secRes.data ?? [];
         const secById = new Map(sySecs.map(sc => [String(sc.id), sc]));
         const latestEnrByStu = new Map();
-        for (const e of enrRes.data ?? []) {
+        for (const e of syEnrs) {
           if (!e.student_record_id || latestEnrByStu.has(e.student_record_id)) continue;
           latestEnrByStu.set(e.student_record_id, e);
         }
 
         const isArchRow = (s) => Boolean(s.is_archived) || ['archived', 'graduated'].includes((s.status ?? '').toLowerCase());
-        let mappedStudents = stuRes.data ?? [];
+        let mappedStudents = (stuRes.data ?? []).map(attachSyMeta);
         if (currentSy?.id) {
           if (isHistoricalYear) {
             mappedStudents = mappedStudents
@@ -247,8 +309,12 @@ export default function StudentsPage() {
                 const e = latestEnrByStu.get(s.student_record_id);
                 const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
                 const enrStLower = (e.enrollment_status || 'Enrolled').toLowerCase();
+                const meta = stuSyMeta.get(s.student_record_id);
+                const graduatedThisSy =
+                  enrStLower === 'graduated' ||
+                  ((s.status || '').toLowerCase() === 'graduated' && String(meta?.latestSyId || '') === String(currentSy.id));
                 const histStatus =
-                  enrStLower === 'graduated' ? 'Graduated' :
+                  graduatedThisSy ? 'Graduated' :
                   enrStLower === 'dropped' ? 'Dropped' :
                   enrStLower === 'transferred out' ? 'Transferred Out' : 'Active';
                 const histArchived = ['dropped', 'transferred out'].includes(enrStLower);
@@ -357,6 +423,14 @@ export default function StudentsPage() {
     if (statusTab === 'active' && !isActiveStudent(s)) return false;
     if (statusTab === 'archived' && !isArchived) return false;
 
+    // School Year filter (especially helpful when locating graduated / archived students by S.Y.)
+    if (syFilter) {
+      const targetSyLabel = schoolYears.find(y => String(y.id) === String(syFilter))?.year_label || '';
+      const hasSyId = (s._syIds || []).includes(String(syFilter));
+      const hasSyLabel = Boolean(targetSyLabel) && (s._syLabels || []).includes(targetSyLabel);
+      if (!hasSyId && !hasSyLabel) return false;
+    }
+
     // Grade filter
     if (gradeFilter && Number(s.grade_level) !== Number(gradeFilter)) return false;
 
@@ -370,8 +444,15 @@ export default function StudentsPage() {
       const studentId = (s.student_id ?? '').toLowerCase();
       const lrnId = (s.lrn_id ?? '').toLowerCase();
       const secName = (s.section_name ?? '').toLowerCase();
+      const syText = (s._syLabels || []).join(' ').toLowerCase();
 
-      if (!fullName.includes(searchLower) && !studentId.includes(searchLower) && !lrnId.includes(searchLower) && !secName.includes(searchLower)) {
+      if (
+        !fullName.includes(searchLower) &&
+        !studentId.includes(searchLower) &&
+        !lrnId.includes(searchLower) &&
+        !secName.includes(searchLower) &&
+        !syText.includes(searchLower)
+      ) {
         return false;
       }
     }
@@ -383,6 +464,10 @@ export default function StudentsPage() {
   function openEdit(student) {
     if (isHistoricalYear) {
       alert(`Switch back to the Active School Year before editing ${student.first_name} ${student.last_name}.`);
+      return;
+    }
+    if (Boolean(student.is_archived) || (student.status ?? '').toLowerCase() === 'archived') {
+      alert(`Archived student records are locked and cannot be edited. Restore ${student.first_name} ${student.last_name} first if updates are needed.`);
       return;
     }
     setEditStudent(student);
@@ -665,7 +750,11 @@ export default function StudentsPage() {
       previous_school:          form.student_type === 'Transferee' ? (form.previous_school?.trim() || null) : null,
       previous_school_address:  form.student_type === 'Transferee' ? (form.previous_school_address?.trim() || null) : null,
       last_grade_completed:     form.student_type === 'Transferee' ? (form.last_grade_completed?.trim() || null) : null,
-      last_school_year:         form.student_type === 'Transferee' ? (form.last_school_year?.trim() || null) : null,
+      last_school_year:         form.status === 'Graduated'
+        ? (form.last_school_year?.trim() || activeSchoolYear?.year_label || currentSy?.year_label || null)
+        : form.student_type === 'Transferee'
+          ? (form.last_school_year?.trim() || null)
+          : null,
       months_elapsed:           form.student_type === 'Transferee' ? Math.min(9, Math.max(0, Number(form.months_elapsed) || 0)) : 0,
       is_repeater:              form.student_type === 'Repeater',
       completion_confirmed:     editStudent
@@ -901,6 +990,11 @@ export default function StudentsPage() {
       alert('Switch back to the Active School Year before deleting student records.');
       return;
     }
+    if (isArchivedOrGraduated(deleteTarget)) {
+      alert('Archived and graduated student records are retained for audit history and cannot be deleted.');
+      setDeleteTarget(null);
+      return;
+    }
     const { error } = await supabase.from('students').delete().eq('student_record_id', deleteTarget.student_record_id);
     if (error) {
       alert(`Failed to delete student record: ${error.message}`);
@@ -1078,12 +1172,23 @@ export default function StudentsPage() {
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>School Year (Graduated / Record)</label>
+              <select className="filter-select" style={{ width: '100%' }} value={syFilter} onChange={e => setSyFilter(e.target.value)}>
+                <option value="">All School Years</option>
+                {schoolYears.map(sy => (
+                  <option key={sy.id} value={sy.id}>
+                    S.Y. {sy.year_label}{sy.is_active ? ' (Active)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Student</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
                   className="search-input"
                   style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
-                  placeholder="Name, LRN, Student ID, or Section..."
+                  placeholder="Name, LRN, ID, Section, or S.Y. (e.g. 2025-2026)..."
                   value={search}
                   onChange={e => setSearch(e.target.value)}
                 />
@@ -1254,13 +1359,20 @@ export default function StudentsPage() {
                             return st ? <span style={st}>{t}</span> : <span style={{ fontSize: '12px', color: '#555' }}>{t}</span>;
                           })()}
                         </td>
-                        <td><StatusBadge status={s.status} isArchived={isArch} /></td>
+                        <td>
+                          <StatusBadge status={s.status} isArchived={isArch} />
+                          {(isArch || (s.status || '').toLowerCase() === 'graduated') && s._recordSyLabel && (
+                            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '3px', fontWeight: '600' }}>
+                              S.Y. {s._recordSyLabel}
+                            </div>
+                          )}
+                        </td>
                         <td>
                           <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                             <button className="btn btn-secondary btn-sm" onClick={() => setViewStudent(s)} title="View Profile">
                               <IcoView />
                             </button>
-                            {!isHistoricalYear && (
+                            {!isHistoricalYear && !isArch && (
                               <button className="btn btn-secondary btn-sm" onClick={() => openEdit(s)} title="Edit Record">
                                 <IcoEdit />
                               </button>
@@ -1300,7 +1412,7 @@ export default function StudentsPage() {
                                 <IcoArchive />
                               </button>
                             ))}
-                            {!isHistoricalYear && (
+                            {!isHistoricalYear && statusTab !== 'archived' && !isArchivedOrGraduated(s) && (
                               <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(s)} title="Delete Record">
                                 <IcoTrash />
                               </button>
@@ -1451,24 +1563,28 @@ export default function StudentsPage() {
                   Verify Completion &amp; Promote
                 </button>
               )}
-              <button
-                className="btn btn-secondary"
-                onClick={() => {
-                  const target = viewStudent;
-                  setLoginTarget({
-                    name: `${target.first_name} ${target.last_name}`,
-                    email: target.email,
-                    role: 'student',
-                    id: target.student_record_id,
-                    type: 'student',
-                  });
-                }}
-              >
-                <IcoKey /> Create Portal Login
-              </button>
-              <button className="btn btn-primary" onClick={() => { const target = viewStudent; setViewStudent(null); openEdit(target); }}>
-                <IcoEdit /> Edit Profile
-              </button>
+              {!isHistoricalYear && !(Boolean(viewStudent.is_archived) || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'].includes((viewStudent.status || '').toLowerCase())) && (
+                <button
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    const target = viewStudent;
+                    setLoginTarget({
+                      name: `${target.first_name} ${target.last_name}`,
+                      email: target.email,
+                      role: 'student',
+                      id: target.student_record_id,
+                      type: 'student',
+                    });
+                  }}
+                >
+                  <IcoKey /> Create Portal Login
+                </button>
+              )}
+              {!isHistoricalYear && !(Boolean(viewStudent.is_archived) || (viewStudent.status || '').toLowerCase() === 'archived') && (
+                <button className="btn btn-primary" onClick={() => { const target = viewStudent; setViewStudent(null); openEdit(target); }}>
+                  <IcoEdit /> Edit Profile
+                </button>
+              )}
             </div>
           </div>
         </div>

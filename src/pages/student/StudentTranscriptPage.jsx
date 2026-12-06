@@ -4,6 +4,7 @@ import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
 import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
+import { fetchSubjectRegistry, filterSubjectsForSy } from '../../utils/subjectSyRegistry';
 
 function IcoTranscript() {
   return (
@@ -67,7 +68,7 @@ export default function StudentTranscriptPage() {
           trQuery.maybeSingle(),
           supabase
             .from('subjects')
-            .select('subject_name, grade_level, strand_id, status')
+            .select('subject_id, subject_name, grade_level, strand_id, status')
             .eq('status', 'Active'),
           fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear }),
           supabase
@@ -79,6 +80,8 @@ export default function StudentTranscriptPage() {
         ]);
 
         if (ignore) return;
+        const subReg = await fetchSubjectRegistry(supabase, subjs ?? []);
+        const syDbSubjects = filterSubjectsForSy(subjs ?? [], subReg, currentSy);
 
         if (currentSy?.id) {
           const { data: qData } = await supabase
@@ -130,7 +133,7 @@ export default function StudentTranscriptPage() {
           setSySnapshot(snap);
           setGrades(g ?? []);
           setTranscript(t);
-          setDbSubjects(subjs ?? []);
+          setDbSubjects(syDbSubjects);
           setStrandCode(snap.strandCode ?? null);
         }
       } catch (err) {

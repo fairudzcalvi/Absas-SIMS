@@ -1,0 +1,155 @@
+/**
+ * Per-School-Year Subject Registry backed by `school_policies` (`category = 'Academic'`).
+ * Stores which `subjects.subject_id` records belong to each school year so switching to
+ * a new school year starts with an empty (clean slate) subject catalog unless copied
+ * or added for that year, while preserving historical subjects per school year.
+ */
+
+export const SUBJECT_SY_POLICY_NAME = 'School Year Subject Assignments';
+
+export function parseSubjectRegistry(rawDescription) {
+  try {
+    const parsed = typeof rawDescription === 'string'
+      ? JSON.parse(rawDescription)
+      : rawDescription;
+    if (!parsed || typeof parsed !== 'object' || !parsed.bySy || typeof parsed.bySy !== 'object') {
+      return {};
+    }
+    const clean = {};
+    for (const [syId, ids] of Object.entries(parsed.bySy)) {
+      if (!syId || !Array.isArray(ids)) continue;
+      clean[String(syId)] = Array.from(new Set(ids.map(v => String(v))));
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Derive initial per-S.Y. mapping when no registry policy row exists yet:
+ * - School years that already have grades or schedules (or the oldest school year when none do)
+ *   retain existing catalog subjects.
+ * - Newer clean-slate school years start with an empty subject list (`[]`).
+ */
+export async function resolveBaselineSubjectBySy(supabase, allSubjects = []) {
+  const allIds = Array.from(new Set((allSubjects ?? []).map(s => String(s.subject_id)).filter(Boolean)));
+  if (!supabase || allIds.length === 0) return {};
+
+  const [{ data: syRows }, { data: schedRows }, { data: gradeRows }] = await Promise.all([
+    supabase.from('school_years').select('id, year_label, is_active, created_at').order('year_label', { ascending: true }),
+    supabase.from('schedules').select('school_year_id, school_year'),
+    supabase.from('grades').select('school_year_id, school_year'),
+  ]);
+
+  const years = syRows ?? [];
+  if (years.length === 0) return {};
+
+  const usedSyIds = new Set();
+  const markSyUsed = (row) => {
+    if (row?.school_year_id) usedSyIds.add(String(row.school_year_id));
+    if (row?.school_year) {
+      const matched = years.find(y => y.year_label === row.school_year);
+      if (matched?.id) usedSyIds.add(String(matched.id));
+    }
+  };
+  (schedRows ?? []).forEach(markSyUsed);
+  (gradeRows ?? []).forEach(markSyUsed);
+
+  const baseline = {};
+  if (usedSyIds.size > 0) {
+    for (const y of years) {
+      baseline[String(y.id)] = usedSyIds.has(String(y.id)) ? [...allIds] : [];
+    }
+  } else {
+    // No schedules or grades anywhere yet: give existing catalog only to the earliest S.Y.
+    years.forEach((y, idx) => {
+      baseline[String(y.id)] = idx === 0 ? [...allIds] : [];
+    });
+  }
+  return baseline;
+}
+
+export async function fetchSubjectRegistry(supabase, allSubjects = []) {
+  if (!supabase) return {};
+  try {
+    const { data, error } = await supabase
+      .from('school_policies')
+      .select('id, policy_name, description, is_active, created_at')
+      .eq('policy_name', SUBJECT_SY_POLICY_NAME)
+      .order('is_active', { ascending: false })
+      .order('created_at', { ascending: true });
+
+    if (error) return {};
+    const existingRow = (data ?? [])[0] || null;
+    if (existingRow) {
+      return parseSubjectRegistry(existingRow.description);
+    }
+    return await resolveBaselineSubjectBySy(supabase, allSubjects);
+  } catch {
+    return {};
+  }
+}
+
+export async function saveSubjectRegistry(supabase, bySy = {}) {
+  const payloadDesc = JSON.stringify({ bySy });
+
+  const { data: existingRows, error: fetchErr } = await supabase
+    .from('school_policies')
+    .select('id, is_active, created_at')
+    .eq('policy_name', SUBJECT_SY_POLICY_NAME)
+    .order('is_active', { ascending: false })
+    .order('created_at', { ascending: true });
+
+  if (fetchErr) throw fetchErr;
+
+  if (existingRows && existingRows.length > 0) {
+    const targetId = existingRows[0].id;
+    const { error: updErr } = await supabase
+      .from('school_policies')
+      .update({
+        category: 'Academic',
+        description: payloadDesc,
+        is_active: true,
+      })
+      .eq('id', targetId);
+    if (updErr) throw updErr;
+  } else {
+    const { error: insErr } = await supabase
+      .from('school_policies')
+      .insert([{
+        policy_name: SUBJECT_SY_POLICY_NAME,
+        category: 'Academic',
+        description: payloadDesc,
+        is_active: true,
+      }]);
+    if (insErr) throw insErr;
+  }
+
+  return bySy;
+}
+
+/**
+ * Filter a global `subjects` array to the subjects assigned to `currentSy`.
+ * Returns `[]` if `currentSy` has no subjects assigned (clean slate per S.Y.).
+ */
+export function filterSubjectsForSy(allSubjects = [], bySy = {}, currentSy = null) {
+  if (!currentSy?.id) return allSubjects ?? [];
+  const syKey = String(currentSy.id);
+  if (!bySy || !Object.hasOwn(bySy, syKey)) {
+    return Object.keys(bySy || {}).length === 0 ? (allSubjects ?? []) : [];
+  }
+  const allowedIds = new Set((bySy[syKey] || []).map(String));
+  return (allSubjects ?? []).filter(s => allowedIds.has(String(s.subject_id)));
+}
+
+/**
+ * True if `subjectId` is still assigned to any school year other than `excludeSyId`.
+ */
+export function isSubjectUsedInOtherSy(subjectId, bySy = {}, excludeSyId = '') {
+  const target = String(subjectId);
+  const excl = String(excludeSyId || '');
+  return Object.entries(bySy || {}).some(([syId, ids]) =>
+    syId !== excl && Array.isArray(ids) && ids.some(id => String(id) === target)
+  );
+}

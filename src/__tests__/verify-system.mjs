@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findMatchedSiblings, resolveAutoSiblingEligibility } from '../utils/financeRules.js';
+import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -375,6 +376,7 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'),
     path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx'),
     path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'),
+    path.join(rootDir, 'src', 'utils', 'subjectSyRegistry.js'),
     path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentLayout.jsx'),
@@ -496,6 +498,50 @@ test('Settings School Year modal is editable before activation and Scholarships 
   assert.ok(appCode.includes('path="scholarships"') && appCode.includes('ScholarshipsPage'), 'App.jsx must mount /dashboard/scholarships');
   assert.ok(fs.existsSync(path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx')), 'ScholarshipsPage.jsx must exist');
   assert.ok(fs.existsSync(path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js')), 'assistanceRegistry.js must exist');
+});
+
+// ==========================================
+// TEST SUITE 7: Archive Rules, Graduated S.Y. Search & Subject S.Y. Isolation
+// ==========================================
+
+test('Subjects are partitioned per School Year with clean slate on new S.Y. and copy support', () => {
+  const catalog = [
+    { subject_id: 'subj-1', subject_name: 'English 7', grade_level: 7 },
+    { subject_id: 'subj-2', subject_name: 'Mathematics 7', grade_level: 7 },
+  ];
+  const parsed = parseSubjectRegistry(JSON.stringify({
+    bySy: {
+      'sy-2025': ['subj-1', 'subj-2'],
+      'sy-2026': [],
+    },
+  }));
+
+  assert.equal(filterSubjectsForSy(catalog, parsed, { id: 'sy-2025' }).length, 2, 'Past S.Y. retains its 2 subjects');
+  assert.equal(filterSubjectsForSy(catalog, parsed, { id: 'sy-2026' }).length, 0, 'New clean-slate S.Y. starts empty');
+  assert.equal(isSubjectUsedInOtherSy('subj-1', parsed, 'sy-2026'), true, 'Detects subject still used in prior S.Y.');
+
+  const subjectsCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SubjectsPage.jsx'), 'utf8');
+  assert.ok(subjectsCode.includes('isHistoricalYear'), 'SubjectsPage must lock actions in historical mode');
+  assert.ok(subjectsCode.includes('handleCopySubjectsFromPreviousSy'), 'SubjectsPage must allow copying subjects from previous S.Y.');
+  assert.ok(subjectsCode.includes('Copy Subjects from Previous S.Y.'), 'SubjectsPage must expose Copy Subjects action');
+
+  const settingsCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SettingsPage.jsx'), 'utf8');
+  assert.ok(settingsCode.includes('saveSubjectRegistry'), 'Settings S.Y. switch must initialize empty subject slate for new active S.Y.');
+});
+
+test('Archived records forbid Delete everywhere, Teachers cannot edit when archived, and Graduated students are searchable by S.Y.', () => {
+  const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
+  assert.ok(facCode.includes('!isHistoricalYear && !isArch && ('), 'Faculty row must hide Edit button when archived');
+  assert.ok(facCode.includes("!isHistoricalYear && !isArch && statusTab !== 'archived'"), 'Faculty row must hide Delete button in archive');
+  assert.ok(facCode.includes('isFacultyArchived(deleteTarget)'), 'Faculty handleDelete must guard against deleting archived records');
+
+  const stuCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'StudentsPage.jsx'), 'utf8');
+  assert.ok(stuCode.includes("statusTab !== 'archived' && !isArchivedOrGraduated(s)"), 'Students row must hide Delete button in archive/graduated views');
+  assert.ok(stuCode.includes('isArchivedOrGraduated(deleteTarget)'), 'Students handleDelete must forbid deleting archived or graduated records');
+  assert.ok(stuCode.includes('School Year (Graduated / Record)'), 'Students filter bar must let admins search/filter graduated students by School Year');
+
+  const trCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'), 'utf8');
+  assert.ok(trCode.includes('value="graduated"'), 'Transcripts page must include Graduated status filter');
 });
 
 console.log('----------------------------------------------------');

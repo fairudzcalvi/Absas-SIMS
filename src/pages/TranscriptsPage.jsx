@@ -214,6 +214,7 @@ export default function TranscriptsPage() {
           section_name: resolvedSec || (isHistoricalYear ? '' : s.section_name),
           scholarship_id: enr.scholarship_id || (!isHistoricalYear ? s.scholarship_id : null),
           secondary_scholarship_id: enr.secondary_scholarship_id || (!isHistoricalYear ? s.secondary_scholarship_id : null),
+          status: enr.enrollment_status === 'Graduated' ? 'Graduated' : (s.status || 'Active'),
         };
       }
       return s;
@@ -310,6 +311,7 @@ export default function TranscriptsPage() {
     }
     if (statusFilter === 'complete')   rows = rows.filter(s => !!tMap[s.student_record_id]);
     if (statusFilter === 'incomplete') rows = rows.filter(s => !tMap[s.student_record_id]);
+    if (statusFilter === 'graduated')  rows = rows.filter(s => (s.status || '').toLowerCase() === 'graduated');
 
     setStudents(rows);
 
@@ -523,6 +525,7 @@ export default function TranscriptsPage() {
                 <option value="">All Status</option>
                 <option value="complete">Complete</option>
                 <option value="incomplete">Incomplete</option>
+                <option value="graduated">Graduated</option>
               </select>
             </div>
           </div>
@@ -564,6 +567,11 @@ export default function TranscriptsPage() {
                         <td>
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
                             <TranscriptBadge hasTranscript={!!t} />
+                            {(s.status || '').toLowerCase() === 'graduated' && (
+                              <span style={{ background: '#e8f0fe', color: '#1a73e8', fontSize: '11px', fontWeight: '700', padding: '2px 7px', borderRadius: '6px' }}>
+                                Graduated
+                              </span>
+                            )}
                             {hold?.isOverdue && (
                               <span style={{ background: '#fee2e2', color: '#991b1b', fontSize: '11px', fontWeight: '700', padding: '2px 7px', borderRadius: '6px' }}>
                                 Overdue Hold

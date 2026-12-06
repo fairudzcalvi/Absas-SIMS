@@ -17,6 +17,7 @@ import {
   parseSectionFilterToken,
   fetchScopedStudents,
 } from '../../utils/teacherRoster';
+import { fetchSubjectRegistry, filterSubjectsForSy } from '../../utils/subjectSyRegistry';
 
 /* ── Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoGrades() {
@@ -254,34 +255,44 @@ export default function TeacherGradesPage() {
 
       const { data, error } = await supabase
         .from('subjects')
-        .select('subject_name, grade_level')
+        .select('subject_id, subject_name, grade_level')
         .eq('status', 'Active');
 
-      const dbSubjects = (!error && data)
-        ? data.filter(s => !gl || !s.grade_level || s.grade_level === gl).map(s => s.subject_name)
+      const subReg = await fetchSubjectRegistry(supabase, data ?? []);
+      const sySubjRows = filterSubjectsForSy(data ?? [], subReg, currentSy);
+      const dbSubjects = (!error && sySubjRows)
+        ? sySubjRows.filter(s => !gl || !s.grade_level || s.grade_level === gl).map(s => s.subject_name)
         : [];
 
       let prevSubjs = [];
       if (gl) {
-        const { data: glStudents } = await supabase
-          .from('students')
-          .select('student_record_id, is_archived')
-          .eq('grade_level', gl);
-        const ids = (glStudents || [])
-          .filter(s => !s.is_archived)
+        const scopedRoster = await fetchScopedStudents(supabase, { currentSy, isHistoricalYear, gradeLevel: gl });
+        const ids = (scopedRoster || [])
           .map(s => s.student_record_id)
           .filter(Boolean);
         for (let i = 0; i < ids.length; i += 100) {
-          const { data: gradeSubjs } = await supabase
+          let gq = supabase
             .from('grades')
             .select('subject')
             .in('student_record_id', ids.slice(i, i + 100));
+          if (currentSy?.id) {
+            gq = currentSy?.year_label
+              ? gq.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
+              : gq.eq('school_year_id', currentSy.id);
+          }
+          const { data: gradeSubjs } = await gq;
           if (gradeSubjs) {
             prevSubjs.push(...gradeSubjs.map(g => g.subject).filter(Boolean));
           }
         }
       } else {
-        const { data: gradeSubjs } = await supabase.from('grades').select('subject');
+        let gq = supabase.from('grades').select('subject');
+        if (currentSy?.id) {
+          gq = currentSy?.year_label
+            ? gq.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
+            : gq.eq('school_year_id', currentSy.id);
+        }
+        const { data: gradeSubjs } = await gq;
         prevSubjs = gradeSubjs ? gradeSubjs.map(g => g.subject).filter(Boolean) : [];
       }
 
@@ -291,7 +302,7 @@ export default function TeacherGradesPage() {
     }
     loadSubjects();
     return () => { ignore = true; };
-  }, [supabase, gradeFilter]);
+  }, [supabase, gradeFilter, currentSy, isHistoricalYear]);
 
   const isLeadership = useMemo(() => isLeadershipProfile(profile), [profile]);
 

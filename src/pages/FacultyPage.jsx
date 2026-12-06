@@ -5,6 +5,7 @@ import CreateLoginModal from '../components/CreateLoginModal';
 import { normalizeEmail } from '../utils/email';
 import { getNextFacultyId, findFacultyByFacultyId, isFacultyIdViolation, duplicateFacultyIdMessage } from '../utils/facultyId';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
+import { fetchSubjectRegistry, filterSubjectsForSy } from '../utils/subjectSyRegistry';
 
 function IcoKey() {
   return (
@@ -277,13 +278,14 @@ export default function FacultyPage() {
         setFaculty(mappedFac);
       }
 
-      // 3. Fetch Subjects catalog for multi-select dropdown
+      // 3. Fetch Subjects catalog for multi-select dropdown (scoped to selected S.Y.)
       const { data: subData, error: subErr } = await supabase
         .from('subjects')
         .select('subject_id, subject_name, subject_code, grade_level')
         .order('subject_name', { ascending: true });
       if (subErr) console.error('Error loading subjects:', subErr);
-      setAvailableSubjects(subData ?? []);
+      const subReg = await fetchSubjectRegistry(supabase, subData ?? []);
+      setAvailableSubjects(filterSubjectsForSy(subData ?? [], subReg, currentSy));
 
     } catch (err) {
       setDbNotice(err.message);
@@ -360,6 +362,10 @@ export default function FacultyPage() {
       alert(`Switch back to the Active School Year before editing ${item.first_name} ${item.last_name}.`);
       return;
     }
+    if (isFacultyArchived(item)) {
+      alert(`Archived faculty records are locked and cannot be edited. Restore ${item.first_name} ${item.last_name} first if changes are needed.`);
+      return;
+    }
     setEditItem(item);
     setFacultyIdAuto(false);
     setForm({
@@ -415,6 +421,10 @@ export default function FacultyPage() {
     e.preventDefault();
     if (isHistoricalYear) {
       setFormError(`Cannot modify faculty records while viewing archived S.Y. ${currentSy?.year_label}.`);
+      return;
+    }
+    if (editItem && isFacultyArchived(editItem)) {
+      setFormError('Archived faculty records cannot be edited. Restore the faculty record first.');
       return;
     }
     if (!form.first_name || !form.last_name || !form.position) {
@@ -611,6 +621,15 @@ export default function FacultyPage() {
   /* Permanent Delete */
   async function handleDelete() {
     if (!deleteTarget) return;
+    if (isHistoricalYear) {
+      alert('Switch back to the Active School Year before deleting faculty records.');
+      return;
+    }
+    if (isFacultyArchived(deleteTarget)) {
+      alert('Archived faculty records cannot be deleted.');
+      setDeleteTarget(null);
+      return;
+    }
     const { error: advErr } = await supabase
       .from('sections')
       .update({ adviser_id: null })
@@ -928,7 +947,7 @@ export default function FacultyPage() {
                             >
                               <IcoCalendar />
                             </button>
-                            {!isHistoricalYear && (
+                            {!isHistoricalYear && !isArch && (
                               <button className="btn btn-secondary btn-sm" onClick={() => openEdit(f)} title="Edit Record">
                                 <IcoEdit />
                               </button>
@@ -959,7 +978,7 @@ export default function FacultyPage() {
                                 <IcoArchive />
                               </button>
                             ))}
-                            {!isHistoricalYear && (
+                            {!isHistoricalYear && !isArch && statusTab !== 'archived' && (
                               <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(f)} title="Delete Record">
                                 <IcoTrash />
                               </button>
@@ -1036,7 +1055,7 @@ export default function FacultyPage() {
                   <IcoKey /> Create Portal Login
                 </button>
               )}
-              {!isHistoricalYear && (
+              {!isHistoricalYear && !isFacultyArchived(viewFaculty) && (
                 <button className="btn btn-primary" onClick={() => { const target = viewFaculty; setViewFaculty(null); openEdit(target); }}>
                   <IcoEdit /> Edit Profile
                 </button>

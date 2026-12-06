@@ -10,6 +10,7 @@ import {
   formatDaysShort,
   formatTime12h,
 } from '../utils/scheduleDays';
+import { fetchSubjectRegistry, filterSubjectsForSy } from '../utils/subjectSyRegistry';
 
 /* ── Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoCalendar({ size = 26 }) {
@@ -282,12 +283,14 @@ export default function SchedulesPage() {
       .select('subject_id, subject_name, subject_code, grade_level')
       .order('subject_name', { ascending: true });
     if (subjErr) console.error('Error loading subjects catalog:', subjErr);
+    const subReg = await fetchSubjectRegistry(supabase, subjs ?? []);
+    const sySubjs = filterSubjectsForSy(subjs ?? [], subReg, currentSy);
 
     return {
       teachers: facRes.data ?? [],
       schedules: schedRes.data ?? [],
       sections: secRes.data ?? [],
-      subjects: subjs ?? [],
+      subjects: sySubjs,
       activeSy: syRes.data ?? null,
     };
   }, [supabase, currentSy]);

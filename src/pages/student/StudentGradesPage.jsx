@@ -4,6 +4,7 @@ import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
 import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
+import { fetchSubjectRegistry, filterSubjectsForSy } from '../../utils/subjectSyRegistry';
 
 function IcoGrades() {
   return (
@@ -53,7 +54,7 @@ export default function StudentGradesPage() {
           gQuery,
           supabase
             .from('subjects')
-            .select('subject_name, grade_level, strand_id, status')
+            .select('subject_id, subject_name, grade_level, strand_id, status')
             .eq('status', 'Active'),
           fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear }),
           supabase
@@ -65,6 +66,8 @@ export default function StudentGradesPage() {
         ]);
 
         if (ignore) return;
+        const subReg = await fetchSubjectRegistry(supabase, sData ?? []);
+        const syDbSubjects = filterSubjectsForSy(sData ?? [], subReg, currentSy);
 
         // Evaluate financial hold for overdue balance (strictly match current S.Y., falling back only to unscoped legacy rows)
         const finRow =
@@ -119,7 +122,7 @@ export default function StudentGradesPage() {
         if (!ignore) {
           setSySnapshot(snap);
           setGrades(gData ?? []);
-          setDbSubjects(sData ?? []);
+          setDbSubjects(syDbSubjects);
           setStrandCode(snap.strandCode ?? null);
         }
       } catch (err) {
