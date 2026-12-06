@@ -4,6 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findMatchedSiblings, resolveAutoSiblingEligibility } from '../utils/financeRules.js';
 import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
+import { getSchoolYearStartYear } from '../utils/formatters.js';
+import { formatStudentId } from '../utils/studentId.js';
+import { formatFacultyId } from '../utils/facultyId.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -542,6 +545,18 @@ test('Archived records forbid Delete everywhere, Teachers cannot edit when archi
 
   const trCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'), 'utf8');
   assert.ok(trCode.includes('value="graduated"'), 'Transcripts page must include Graduated status filter');
+});
+
+test('Auto-generated Student IDs, Faculty IDs, and OR numbers align with active School Year start year', () => {
+  assert.equal(getSchoolYearStartYear({ year_label: '2032-2033' }), 2032);
+  assert.equal(getSchoolYearStartYear({ year_label: '2025-2026' }), 2025);
+  assert.equal(formatStudentId(getSchoolYearStartYear({ year_label: '2032-2033' }), 1), 'STU-2032-0001');
+  assert.equal(formatFacultyId(getSchoolYearStartYear({ year_label: '2032-2033' }), 1), 'FAC-2032-001');
+
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(enrCode.includes('getNextStudentId(supabase, activeSyYear)'), 'EnrollmentPage must pass activeSyYear to getNextStudentId');
+  const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
+  assert.ok(facCode.includes('getNextFacultyId(supabase, activeSyYear'), 'FacultyPage must pass activeSyYear to getNextFacultyId');
 });
 
 console.log('----------------------------------------------------');

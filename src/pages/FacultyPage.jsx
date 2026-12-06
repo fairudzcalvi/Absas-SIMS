@@ -6,6 +6,7 @@ import { normalizeEmail } from '../utils/email';
 import { getNextFacultyId, findFacultyByFacultyId, isFacultyIdViolation, duplicateFacultyIdMessage } from '../utils/facultyId';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
 import { fetchSubjectRegistry, filterSubjectsForSy } from '../utils/subjectSyRegistry';
+import { getSchoolYearStartYear } from '../utils/formatters';
 
 function IcoKey() {
   return (
@@ -192,6 +193,7 @@ const EMPTY_FORM = {
 export default function FacultyPage() {
   const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
+  const activeSyYear = getSchoolYearStartYear(activeSchoolYear || currentSy);
   const navigate = useNavigate();
 
   const [faculty, setFaculty]               = useState([]);
@@ -351,7 +353,7 @@ export default function FacultyPage() {
     setFacultyIdAuto(true);
     setFormError('');
     setModalOpen(true);
-    getNextFacultyId(supabase)
+    getNextFacultyId(supabase, activeSyYear)
       .then(id => setForm(f => (f.faculty_id ? f : { ...f, faculty_id: id })))
       .catch(() => { /* ID will be generated on save instead */ });
   }
@@ -439,11 +441,11 @@ export default function FacultyPage() {
     let facultyIdFinal = (form.faculty_id || '').trim();
     const autoId = !editItem && facultyIdAuto;
     try {
-      if (!facultyIdFinal) facultyIdFinal = await getNextFacultyId(supabase);
+      if (!facultyIdFinal) facultyIdFinal = await getNextFacultyId(supabase, activeSyYear);
       const clash = await findFacultyByFacultyId(supabase, facultyIdFinal, editItem?.faculty_record_id);
       if (clash) {
         if (autoId) {
-          facultyIdFinal = await getNextFacultyId(supabase);
+          facultyIdFinal = await getNextFacultyId(supabase, activeSyYear);
         } else {
           setFormError(duplicateFacultyIdMessage(facultyIdFinal, clash));
           setSaving(false);
@@ -512,7 +514,7 @@ export default function FacultyPage() {
       // Another admin may have taken the ID between check and save: retry with the next free one
       for (let attempt = 0; res.error && isFacultyIdViolation(res.error) && attempt < 5; attempt++) {
         if (!autoId) throw new Error(duplicateFacultyIdMessage(facultyIdFinal, await findFacultyByFacultyId(supabase, facultyIdFinal, editItem?.faculty_record_id).catch(() => null)));
-        facultyIdFinal = await getNextFacultyId(supabase, new Date().getFullYear(), attempt);
+        facultyIdFinal = await getNextFacultyId(supabase, activeSyYear, attempt);
         payload.faculty_id = facultyIdFinal;
         res = await executeSave(payload);
       }
@@ -1094,7 +1096,7 @@ export default function FacultyPage() {
                       <input
                         value={form.faculty_id}
                         onChange={e => { setFormError(''); setFacultyIdAuto(false); setForm(f => ({ ...f, faculty_id: e.target.value })); }}
-                        placeholder="Auto-generated (e.g. FAC-2026-025)"
+                        placeholder={`Auto-generated (e.g. FAC-${activeSyYear}-001)`}
                         required
                       />
                     </div>

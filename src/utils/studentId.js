@@ -6,14 +6,16 @@
  * existing records unless two admins save at the same instant - callers should
  * also retry on a unique violation (see isStudentIdViolation).
  */
-import { escapeLike } from './email';
+import { escapeLike } from './email.js';
+import { getSchoolYearStartYear } from './formatters.js';
 
 export function formatStudentId(year, n) {
   return `STU-${year}-${String(n).padStart(4, '0')}`;
 }
 
 /** Highest sequence number used so far for the given year (0 if none). */
-export async function getHighestStudentSeq(supabase, year) {
+export async function getHighestStudentSeq(supabase, yearOrSy) {
+  const year = getSchoolYearStartYear(yearOrSy);
   const prefix = `STU-${year}-`;
   const { data, error } = await supabase
     .from('students')
@@ -32,7 +34,8 @@ export async function getHighestStudentSeq(supabase, year) {
 }
 
 /** Next free student_id. `skip` lets a retry jump ahead after a collision. */
-export async function getNextStudentId(supabase, year = new Date().getFullYear(), skip = 0) {
+export async function getNextStudentId(supabase, yearOrSy = new Date().getFullYear(), skip = 0) {
+  const year = getSchoolYearStartYear(yearOrSy);
   const max = await getHighestStudentSeq(supabase, year);
   return formatStudentId(year, max + 1 + skip);
 }

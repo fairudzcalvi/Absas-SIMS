@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { formatGradeSection } from '../utils/formatters';
+import { formatGradeSection, getSchoolYearStartYear } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix, normalizeFeeArray } from '../utils/feeMatrix';
 import {
   NO_REFUND_DISCLAIMER,
@@ -232,6 +232,7 @@ export default function FinancePage() {
   const [search, setSearch]                     = useState('');
 
   const effectiveSy = (schoolYears || []).find(sy => String(sy.id) === String(schoolYearFilter)) || currentSy;
+  const activeOrYear = getSchoolYearStartYear(effectiveSy || activeSchoolYear);
 
   // Record Payment Modal
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
@@ -241,7 +242,7 @@ export default function FinancePage() {
     payment_date:     new Date().toISOString().split('T')[0],
     payment_method:   'Cash',
     payment_for:      'Tuition Fee',
-    or_number:        `OR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+    or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
     reference_number: '',
     remarks:          '',
   }));
@@ -259,7 +260,7 @@ export default function FinancePage() {
     total_amount:     3500,
     payment_date:     new Date().toISOString().split('T')[0],
     payment_method:   'Cash',
-    or_number:        `OR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+    or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
     reference_number: '',
     remarks:          '',
   }));
@@ -596,7 +597,7 @@ export default function FinancePage() {
       payment_date:     new Date().toISOString().split('T')[0],
       payment_method:   'Cash',
       payment_for:      allocationDesc || 'Tuition Fee',
-      or_number:        `OR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
       reference_number: '',
       remarks:          '',
     });
@@ -623,7 +624,7 @@ export default function FinancePage() {
       total_amount:     defaultCatalog.defaultAmount,
       payment_date:     new Date().toISOString().split('T')[0],
       payment_method:   'Cash',
-      or_number:        `OR-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
       reference_number: '',
       remarks:          '',
     });

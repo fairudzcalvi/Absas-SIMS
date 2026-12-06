@@ -26,3 +26,24 @@ export function formatGradeSection(gradeLevel, sectionName) {
   if (!cleanSec) return `Grade ${gradeLevel}`;
   return `Grade ${gradeLevel} - ${cleanSec}`;
 }
+
+/**
+ * Extracts the 4-digit start year from a School Year object or label (e.g. "2032-2033" -> 2032).
+ * Falls back to start_date year or the current calendar year when unavailable.
+ */
+export function getSchoolYearStartYear(schoolYear, fallback = new Date().getFullYear()) {
+  if (typeof schoolYear === 'number' && Number.isFinite(schoolYear)) {
+    return schoolYear;
+  }
+  const label = typeof schoolYear === 'string'
+    ? schoolYear
+    : (schoolYear?.year_label ?? '');
+  const labelMatch = String(label).trim().match(/^(\d{4})/);
+  if (labelMatch) return Number(labelMatch[1]);
+
+  const startDate = typeof schoolYear === 'object' ? (schoolYear?.start_date ?? '') : '';
+  const dateMatch = String(startDate).trim().match(/^(\d{4})/);
+  if (dateMatch) return Number(dateMatch[1]);
+
+  return fallback;
+}

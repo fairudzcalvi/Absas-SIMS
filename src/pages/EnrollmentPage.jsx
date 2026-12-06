@@ -3,7 +3,7 @@ import { normalizeEmailOrNull } from '../utils/email';
 import { getNextStudentId, findStudentByStudentId, isStudentIdViolation, isLrnViolation, duplicateStudentIdMessage } from '../utils/studentId';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { cleanSectionName, formatGradeSection } from '../utils/formatters';
+import { cleanSectionName, formatGradeSection, getSchoolYearStartYear } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
 import {
   NO_REFUND_DISCLAIMER,
@@ -137,6 +137,7 @@ const INITIAL_WIZARD_FORM = {
 export default function EnrollmentPage() {
   const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
+  const activeSyYear = getSchoolYearStartYear(activeSchoolYear || currentSy);
 
   const [enrollments, setEnrollments]   = useState([]);
   const [students, setStudents]         = useState([]);
@@ -306,7 +307,7 @@ export default function EnrollmentPage() {
       student_id_auto: true,
     });
     if (mode === 'new') {
-      getNextStudentId(supabase)
+      getNextStudentId(supabase, activeSyYear)
         .then(id => setWizardForm(f => (f.student_id ? f : { ...f, student_id: id, student_id_auto: true })))
         .catch(() => { /* ID will be generated on save instead */ });
     }
@@ -324,6 +325,7 @@ export default function EnrollmentPage() {
     const isContinuing = searchParams.get('continuing');
     const studentParam = searchParams.get('student');
     if (isNew === 'true') {
+      if (loading) return;
       // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
       openIntakeWizard('new');
       setSearchParams({}, { replace: true });
@@ -551,7 +553,7 @@ export default function EnrollmentPage() {
       if ((wizardForm.mode === 'new' && !isRepeater) || !targetRecordId) {
         const isAutoId = wizardForm.student_id_auto !== false;
         let cleanId = (wizardForm.student_id || '').trim();
-        if (!cleanId) cleanId = await getNextStudentId(supabase);
+        if (!cleanId) cleanId = await getNextStudentId(supabase, activeSyYear);
         const studentPayload = {
           student_id:               cleanId,
           lrn_id:                   wizardForm.lrn_id             || null,
@@ -643,7 +645,7 @@ export default function EnrollmentPage() {
               const clash = await findStudentByStudentId(supabase, cleanId).catch(() => null);
               throw new Error(duplicateStudentIdMessage(cleanId, clash));
             }
-            cleanId = await getNextStudentId(supabase, new Date().getFullYear(), attempt);
+            cleanId = await getNextStudentId(supabase, activeSyYear, attempt);
             continue;
           }
           if (isLrnViolation(stuErr)) {
@@ -1450,7 +1452,7 @@ export default function EnrollmentPage() {
                         <input
                           value={wizardForm.student_id}
                           onChange={e => { setWizardError(''); setWizardForm(f => ({ ...f, student_id: e.target.value, student_id_auto: false })); }}
-                          placeholder="Auto-generated (e.g. STU-2026-0001)"
+                          placeholder={`Auto-generated (e.g. STU-${activeSyYear}-0001)`}
                         />
                         <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
                           Auto-assigned as the next free number. You may type your own; it must be unique.

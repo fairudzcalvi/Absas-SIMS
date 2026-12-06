@@ -3,13 +3,15 @@
  * Older records use other shapes (FAC-0001, FAC-001, FAC-2026); those are ignored
  * when computing the next number.
  */
-import { escapeLike } from './email';
+import { escapeLike } from './email.js';
+import { getSchoolYearStartYear } from './formatters.js';
 
 export function formatFacultyId(year, n) {
   return `FAC-${year}-${String(n).padStart(3, '0')}`;
 }
 
-export async function getHighestFacultySeq(supabase, year) {
+export async function getHighestFacultySeq(supabase, yearOrSy) {
+  const year = getSchoolYearStartYear(yearOrSy);
   const prefix = `FAC-${year}-`;
   const { data, error } = await supabase
     .from('faculty')
@@ -27,7 +29,8 @@ export async function getHighestFacultySeq(supabase, year) {
 }
 
 /** Next free faculty_id; `skip` lets a retry jump ahead after a collision. */
-export async function getNextFacultyId(supabase, year = new Date().getFullYear(), skip = 0) {
+export async function getNextFacultyId(supabase, yearOrSy = new Date().getFullYear(), skip = 0) {
+  const year = getSchoolYearStartYear(yearOrSy);
   const max = await getHighestFacultySeq(supabase, year);
   return formatFacultyId(year, max + 1 + skip);
 }
