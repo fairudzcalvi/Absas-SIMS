@@ -6,7 +6,12 @@
  * inside `school_policies` (Financial category) and synchronizes computed discounts
  * directly with `student_finances`, `enrollments`, and `students`.
  */
-import { calculateStackedDiscount, calculateProratedTuition, isSiblingDiscount } from './financeRules';
+import {
+  calculateStackedDiscount,
+  calculateProratedTuition,
+  calculateProratedGrantValue,
+  isSiblingDiscount,
+} from './financeRules';
 import { getBaseFees } from './feeMatrix';
 
 export const ASSISTANCE_REGISTRY_POLICY_NAME = 'Student Financial Assistance Registry';
@@ -16,6 +21,7 @@ export const ASSISTANCE_CATEGORIES = [
   'SHS Voucher Beneficiary',
   'Academic Scholar',
   'Sibling Discount',
+  'Carried-Over Grant (Transferee)',
   'Financial Aid / Approved Grant',
 ];
 
@@ -126,14 +132,34 @@ export async function syncStudentAssistanceToFinance({
     return 0;
   });
 
-  const grantObjects = ordered.map(a => ({
-    id: a.scholarship_id || a.id,
-    linkedScholarshipId: a.scholarship_id || null,
-    code: a.assistance_code || 'GRANT',
-    name: a.assistance_name || a.grant_category || 'Approved Grant',
-    discount_type: a.discount_type === 'fixed_amount' ? 'fixed_amount' : 'percentage',
-    discount_value: Number(a.discount_value || 0),
-  }));
+  const gradeLevel = enrollment?.grade_level || student.grade_level || 1;
+  const base = getBaseFees(gradeLevel, feeMatrix);
+  const isTransferee = Boolean(financeRow?.is_transferee_prorated || (enrollment?.enrollment_type || student.student_type) === 'Transferee');
+  const elapsed = isTransferee ? Number(financeRow?.months_elapsed ?? enrollment?.months_elapsed ?? student.months_elapsed ?? 0) : 0;
+  const proration = calculateProratedTuition(base.tuition, elapsed);
+
+  const grantObjects = ordered.map(a => {
+    const discountType = a.discount_type === 'fixed_amount' ? 'fixed_amount' : 'percentage';
+    const proratedGrant = calculateProratedGrantValue({
+      discountType,
+      discountValue: a.discount_value,
+      monthsElapsed: elapsed,
+      prorateWithTransferee: isTransferee && Boolean(a.prorate_with_transferee ?? a.is_carried_over),
+    });
+    return {
+      id: a.scholarship_id || a.id,
+      linkedScholarshipId: a.scholarship_id || null,
+      code: a.assistance_code || 'GRANT',
+      name: a.assistance_name || a.grant_category || 'Approved Grant',
+      discount_type: discountType,
+      discount_value: proratedGrant.effectiveValue,
+      is_carried_over: Boolean(a.is_carried_over || a.grant_category === 'Carried-Over Grant (Transferee)'),
+      previous_school: a.previous_school || enrollment?.previous_school || student.previous_school || '',
+      certificate_number: a.certificate_number || '',
+      was_prorated: proratedGrant.wasProrated,
+      original_value: proratedGrant.originalValue,
+    };
+  });
 
   const linkedIds = grantObjects
     .filter(g => g.linkedScholarshipId && scholarships.some(s => String(s.id) === String(g.linkedScholarshipId)))
@@ -141,12 +167,6 @@ export async function syncStudentAssistanceToFinance({
 
   const primarySchId = linkedIds[0] || null;
   const secondarySchId = linkedIds[1] || null;
-
-  const gradeLevel = enrollment?.grade_level || student.grade_level || 1;
-  const base = getBaseFees(gradeLevel, feeMatrix);
-  const isTransferee = Boolean(financeRow?.is_transferee_prorated || (enrollment?.enrollment_type || student.student_type) === 'Transferee');
-  const elapsed = isTransferee ? Number(financeRow?.months_elapsed ?? enrollment?.months_elapsed ?? student.months_elapsed ?? 0) : 0;
-  const proration = calculateProratedTuition(base.tuition, elapsed);
 
   const tuition = financeRow?.tuition_fee != null && financeRow?.tuition_fee !== ''
     ? Number(financeRow.tuition_fee)
@@ -165,7 +185,19 @@ export async function syncStudentAssistanceToFinance({
   });
 
   let totalDiscount = firstTwo.discount;
-  const breakdown = [...firstTwo.breakdown];
+  const breakdown = firstTwo.breakdown.map((item, idx) => {
+    const meta = grantObjects[idx];
+    return meta?.is_carried_over
+      ? {
+          ...item,
+          is_carried_over: true,
+          previous_school: meta.previous_school,
+          certificate_number: meta.certificate_number,
+          was_prorated: meta.was_prorated,
+          original_value: meta.original_value,
+        }
+      : item;
+  });
   if (grantObjects.length > 2) {
     let remTuition = Math.max(0, tuition - totalDiscount);
     for (const extra of grantObjects.slice(2)) {
@@ -182,6 +214,13 @@ export async function syncStudentAssistanceToFinance({
         type: extra.discount_type,
         value: val,
         amount: amt,
+        ...(extra.is_carried_over ? {
+          is_carried_over: true,
+          previous_school: extra.previous_school,
+          certificate_number: extra.certificate_number,
+          was_prorated: extra.was_prorated,
+          original_value: extra.original_value,
+        } : {}),
       });
     }
   }

@@ -211,6 +211,7 @@ export default function SubjectsPage() {
   // Active curriculum tab & grade sub-tab
   const [activeCurrId, setActiveCurrId]     = useState(null); // null = "All"
   const [activeGrade, setActiveGrade]       = useState(null); // null = all grades in curriculum
+  const [statusFilter, setStatusFilter]     = useState(''); // '' | 'Active' | 'Inactive'
 
   // Search within current view
   const [search, setSearch]                 = useState('');
@@ -309,6 +310,7 @@ export default function SubjectsPage() {
       });
     }
     if (activeGrade !== null) list = list.filter(s => s.grade_level === activeGrade);
+    if (statusFilter) list = list.filter(s => (s.status || 'Active').toLowerCase() === statusFilter.toLowerCase());
     if (search.trim()) {
       const q = search.trim().toLowerCase();
       list = list.filter(s =>
@@ -317,7 +319,7 @@ export default function SubjectsPage() {
       );
     }
     return list;
-  }, [subjects, activeCurrId, activeCurriculum, activeGrade, search]);
+  }, [subjects, activeCurrId, activeCurriculum, activeGrade, statusFilter, search]);
 
   /* ── Stats ── */
   const totalSubjects  = subjects.length;
@@ -1254,6 +1256,16 @@ export default function SubjectsPage() {
               </span>
             </h2>
             <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <select
+                className="filter-select"
+                style={{ fontSize: '13px', minWidth: '135px' }}
+                value={statusFilter}
+                onChange={e => setStatusFilter(e.target.value)}
+              >
+                <option value="">All Statuses</option>
+                <option value="Active">Active Only</option>
+                <option value="Inactive">Inactive Only</option>
+              </select>
               {/* Search */}
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
@@ -1279,6 +1291,20 @@ export default function SubjectsPage() {
                   >x</button>
                 )}
               </div>
+              {(activeCurrId !== null || activeGrade !== null || statusFilter || search.trim()) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setActiveCurrId(null);
+                    setActiveGrade(null);
+                    setStatusFilter('');
+                    setSearch('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
               {!isHistoricalYear && subjects.length === 0 && (
                 <button
                   type="button"

@@ -89,6 +89,41 @@ export function isSiblingDiscount(s) {
  * Prorate 10-month tuition for a transferee who enrolled after `monthsElapsed` months.
  * Example: 3 months elapsed => student attends 7 of 10 months => 70% of base tuition.
  */
+/**
+ * Prorates a carried-over transferee scholarship/grant across remaining S.Y. months.
+ * Percentage discounts automatically apply against already-prorated transferee tuition,
+ * whereas fixed-amount annual grants (e.g., DepEd ESC / QVR) are scaled by
+ * remainingMonths / SCHOOL_YEAR_MONTHS when prorateWithTransferee is enabled.
+ */
+export function calculateProratedGrantValue({
+  discountType = 'fixed_amount',
+  discountValue = 0,
+  monthsElapsed = 0,
+  prorateWithTransferee = false,
+}) {
+  const numericVal = Math.max(0, Number(discountValue) || 0);
+  const clampedElapsed = Math.min(Math.max(0, Number(monthsElapsed) || 0), SCHOOL_YEAR_MONTHS - 1);
+  const remainingMonths = Math.max(1, SCHOOL_YEAR_MONTHS - clampedElapsed);
+  const ratio = remainingMonths / SCHOOL_YEAR_MONTHS;
+  if (!prorateWithTransferee || clampedElapsed <= 0 || discountType === 'percentage') {
+    return {
+      effectiveValue: numericVal,
+      originalValue: numericVal,
+      remainingMonths,
+      ratio,
+      wasProrated: false,
+    };
+  }
+  const effectiveValue = Math.round(numericVal * ratio * 100) / 100;
+  return {
+    effectiveValue,
+    originalValue: numericVal,
+    remainingMonths,
+    ratio,
+    wasProrated: true,
+  };
+}
+
 export function calculateProratedTuition(baseTuition, monthsElapsed = 0) {
   const elapsed = Math.min(9, Math.max(0, Number(monthsElapsed) || 0));
   const remainingMonths = SCHOOL_YEAR_MONTHS - elapsed;

@@ -66,6 +66,7 @@ export default function TeacherAttendancePage() {
   const [date, setDate]                   = useState(todayISO());
   const [gradeFilter, setGrade]           = useState(initialGrade);
   const [sectionFilter, setSectionFilter] = useState(initialSecToken);
+  const [statusFilter, setStatusFilter]   = useState('');
   const [search, setSearch]               = useState('');
   const [availableSections, setAvailableSections] = useState([]);
   const [teacherSchedules, setTeacherSchedules]   = useState([]);
@@ -218,8 +219,13 @@ export default function TeacherAttendancePage() {
     return acc;
   }, {});
 
+  const displayedStudents = useMemo(() => {
+    if (!statusFilter) return students;
+    return students.filter(s => (attendance[s.student_record_id] ?? 'Present') === statusFilter);
+  }, [students, attendance, statusFilter]);
+
   const { section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
-  const hasFilters = Boolean(gradeFilter || sectionFilter || search.trim());
+  const hasFilters = Boolean(gradeFilter || sectionFilter || statusFilter || search.trim());
   const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
 
   return (
@@ -252,7 +258,7 @@ export default function TeacherAttendancePage() {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => { setGrade(''); setSectionFilter(''); setSearch(''); }}
+                onClick={() => { setGrade(''); setSectionFilter(''); setStatusFilter(''); setSearch(''); }}
               >
                 Clear Filters
               </button>
@@ -359,6 +365,21 @@ export default function TeacherAttendancePage() {
             </div>
 
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Attendance Status</label>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={statusFilter}
+                onChange={e => setStatusFilter(e.target.value)}
+              >
+                <option value="">All Statuses</option>
+                {STATUS_OPTIONS.map(opt => (
+                  <option key={opt} value={opt}>{opt}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Student</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
@@ -425,7 +446,7 @@ export default function TeacherAttendancePage() {
 
           {loading ? (
             <p className="empty-message">Loading students...</p>
-          ) : students.length === 0 ? (
+          ) : displayedStudents.length === 0 ? (
             <p className="empty-message">No students found matching the selected filters.</p>
           ) : (
             <>
@@ -441,7 +462,7 @@ export default function TeacherAttendancePage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {students.map((s, i) => {
+                    {displayedStudents.map((s, i) => {
                       const status = attendance[s.student_record_id] ?? 'Present';
                       const canEditRow = !isHistoricalYear && authorizedStudentIds.has(s.student_record_id);
                       return (

@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findMatchedSiblings, resolveAutoSiblingEligibility } from '../utils/financeRules.js';
+import {
+  findMatchedSiblings,
+  resolveAutoSiblingEligibility,
+  calculateProratedGrantValue,
+} from '../utils/financeRules.js';
 import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
 import { getSchoolYearStartYear } from '../utils/formatters.js';
 import { formatStudentId } from '../utils/studentId.js';
@@ -378,7 +382,9 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'pages', 'student', 'StudentAttendancePage.jsx'),
     path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'),
     path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'),
     path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'),
+    path.join(rootDir, 'src', 'utils', 'financeRules.js'),
     path.join(rootDir, 'src', 'utils', 'subjectSyRegistry.js'),
     path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
@@ -557,6 +563,74 @@ test('Auto-generated Student IDs, Faculty IDs, and OR numbers align with active 
   assert.ok(enrCode.includes('getNextStudentId(supabase, activeSyYear)'), 'EnrollmentPage must pass activeSyYear to getNextStudentId');
   const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
   assert.ok(facCode.includes('getNextFacultyId(supabase, activeSyYear'), 'FacultyPage must pass activeSyYear to getNextFacultyId');
+});
+
+test('Transferee carried-over scholarships prorate fixed grants and require verification workflow', () => {
+  const registryCode = fs.readFileSync(path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'), 'utf8');
+  assert.ok(
+    registryCode.includes('Carried-Over Grant (Transferee)'),
+    'Assistance categories must include Carried-Over Grant (Transferee)'
+  );
+  assert.ok(
+    registryCode.includes('calculateProratedGrantValue'),
+    'syncStudentAssistanceToFinance must apply calculateProratedGrantValue for transferee carry-over grants'
+  );
+
+  // Fixed annual ₱9,000 ESC grant transferring after 4 months elapsed -> 6/10 remaining = ₱5,400
+  const fixedProrated = calculateProratedGrantValue({
+    discountType: 'fixed_amount',
+    discountValue: 9000,
+    monthsElapsed: 4,
+    prorateWithTransferee: true,
+  });
+  assert.equal(fixedProrated.effectiveValue, 5400);
+  assert.equal(fixedProrated.remainingMonths, 6);
+  assert.equal(fixedProrated.wasProrated, true);
+
+  // Percentage grant stays 50% because calculateStackedDiscount applies it onto already-prorated tuition
+  const pctUnchanged = calculateProratedGrantValue({
+    discountType: 'percentage',
+    discountValue: 50,
+    monthsElapsed: 4,
+    prorateWithTransferee: true,
+  });
+  assert.equal(pctUnchanged.effectiveValue, 50);
+  assert.equal(pctUnchanged.wasProrated, false);
+
+  // Disabled proration keeps full fixed grant
+  const nonProrated = calculateProratedGrantValue({
+    discountType: 'fixed_amount',
+    discountValue: 9000,
+    monthsElapsed: 4,
+    prorateWithTransferee: false,
+  });
+  assert.equal(nonProrated.effectiveValue, 9000);
+  assert.equal(nonProrated.wasProrated, false);
+
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(enrCode.includes('has_prior_scholarship'), 'EnrollmentPage must capture transferee prior-school scholarship flag');
+  assert.ok(enrCode.includes('prior_scholarship_status'), 'EnrollmentPage must support Pending vs Approved verification status on intake');
+
+  const schCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx'), 'utf8');
+  assert.ok(schCode.includes('handleVerifyAndApprove'), 'ScholarshipsPage must provide Verify & Approve workflow for pending grants');
+  assert.ok(schCode.includes('verifiedFilter'), 'ScholarshipsPage must expose Document Verification filter');
+});
+
+test('Search, Section, Role, and Clear Filters controls exist across key portal pages', () => {
+  const trCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'), 'utf8');
+  assert.ok(trCode.includes('holdFilter') && trCode.includes('sectionFilter') && trCode.includes('Clear Filters'));
+
+  const stuCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'StudentsPage.jsx'), 'utf8');
+  assert.ok(stuCode.includes('sectionFilter') && stuCode.includes('typeFilter') && stuCode.includes('Clear Filters'));
+
+  const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
+  assert.ok(facCode.includes('roleFilter') && facCode.includes('Clear Filters'));
+
+  const subCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SubjectsPage.jsx'), 'utf8');
+  assert.ok(subCode.includes('statusFilter') && subCode.includes('Clear Filters'));
+
+  const attCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherAttendancePage.jsx'), 'utf8');
+  assert.ok(attCode.includes('statusFilter') && attCode.includes('displayedStudents'));
 });
 
 console.log('----------------------------------------------------');

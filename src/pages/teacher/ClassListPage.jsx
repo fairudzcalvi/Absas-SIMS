@@ -346,8 +346,22 @@ export default function ClassListPage() {
       <div className="content-area">
         {/* Filters */}
         <div className="card">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
             <h2 className="card-title"><IcoFilter /> Filter Students</h2>
+            {(gradeFilter || sectionFilter || genderFilter || search.trim()) && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setGrade('');
+                  setSectionFilter('');
+                  setGender('');
+                  setSearch('');
+                }}
+              >
+                Clear Filters
+              </button>
+            )}
           </div>
           <div className="form-grid" style={{ alignItems: 'flex-end' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>

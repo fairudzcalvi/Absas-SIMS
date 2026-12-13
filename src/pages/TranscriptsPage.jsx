@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
-import { formatGradeSection } from '../utils/formatters';
+import { cleanSectionName, formatGradeSection } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../utils/financeRules';
 import { getCanonicalSubjectKey } from '../utils/curriculum';
@@ -143,7 +143,10 @@ export default function TranscriptsPage() {
   const [loading, setLoading]       = useState(true);
   const [search, setSearch]         = useState('');
   const [gradeFilter, setGrade]     = useState('');
+  const [sectionFilter, setSectionFilter] = useState('');
   const [statusFilter, setStatus]   = useState('');
+  const [holdFilter, setHoldFilter] = useState('');
+  const [availableSections, setAvailableSections] = useState([]);
 
   const [stats, setStats]           = useState({ total: 0, today: 0, complete: 0, incomplete: 0 });
   const [previewStudent, setPreview] = useState(null);
@@ -296,17 +299,43 @@ export default function TranscriptsPage() {
       incomplete: Math.max(0, allSyStudentRows.length - completeForListed),
     });
 
-    // Apply Grade, Search & Status filters to displayed table rows
+    const secOptions = (() => {
+      const seen = new Set();
+      return allSyStudentRows
+        .filter(s => {
+          if (gradeFilter === 'completers') return [6, 10].includes(Number(s.grade_level));
+          if (gradeFilter) return Number(s.grade_level) === Number(gradeFilter);
+          return true;
+        })
+        .map(s => {
+          const clean = cleanSectionName(s.section_name, s.grade_level);
+          return { key: `${s.grade_level}::${clean}`, grade_level: Number(s.grade_level), clean };
+        })
+        .filter(item => {
+          if (!item.clean || seen.has(item.key)) return false;
+          seen.add(item.key);
+          return true;
+        })
+        .sort((a, b) => a.grade_level - b.grade_level || a.clean.localeCompare(b.clean));
+    })();
+    setAvailableSections(secOptions);
+
+    // Apply Grade, Section, Financial Hold, Search & Status filters to displayed table rows
     let rows = allSyStudentRows;
     if (gradeFilter === 'completers') {
       rows = rows.filter(s => [6, 10].includes(Number(s.grade_level)));
     } else if (gradeFilter) {
       rows = rows.filter(s => Number(s.grade_level) === Number(gradeFilter));
     }
+    if (sectionFilter) {
+      rows = rows.filter(s => `${s.grade_level}::${cleanSectionName(s.section_name, s.grade_level)}` === sectionFilter);
+    }
+    if (holdFilter === 'hold') rows = rows.filter(s => Boolean(hMap[s.student_record_id]?.isOverdue));
+    if (holdFilter === 'clear') rows = rows.filter(s => !hMap[s.student_record_id]?.isOverdue);
     if (search.trim()) {
       const qLower = search.trim().toLowerCase();
       rows = rows.filter(s =>
-        `${s.first_name || ''} ${s.last_name || ''} ${s.lrn_id || ''} ${s.student_id || ''}`.toLowerCase().includes(qLower)
+        `${s.first_name || ''} ${s.last_name || ''} ${s.lrn_id || ''} ${s.student_id || ''} ${s.section_name || ''}`.toLowerCase().includes(qLower)
       );
     }
     if (statusFilter === 'complete')   rows = rows.filter(s => !!tMap[s.student_record_id]);
@@ -316,7 +345,7 @@ export default function TranscriptsPage() {
     setStudents(rows);
 
     setLoading(false);
-  }, [supabase, gradeFilter, search, statusFilter, currentSy, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear]);
+  }, [supabase, gradeFilter, sectionFilter, holdFilter, search, statusFilter, currentSy, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs cleanly when filter deps change
@@ -496,36 +525,109 @@ export default function TranscriptsPage() {
               <button
                 type="button"
                 className={`btn btn-sm ${gradeFilter === 'completers' ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setGrade(g => (g === 'completers' ? '' : 'completers'))}
+                onClick={() => {
+                  setGrade(g => (g === 'completers' ? '' : 'completers'));
+                  setSectionFilter('');
+                }}
               >
                 <IcoBatch /> {gradeFilter === 'completers' ? 'Showing Grade 6 & 10 Completers' : 'Grade 6 & 10 Completers'}
               </button>
+              {(search.trim() || gradeFilter || sectionFilter || statusFilter || holdFilter) && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setSearch('');
+                    setGrade('');
+                    setSectionFilter('');
+                    setStatus('');
+                    setHoldFilter('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
             </div>
           </div>
-          <div className="form-grid">
+          <div className="form-grid" style={{ alignItems: 'flex-end' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Student</label>
-              <input
-                placeholder="Search by name, Student ID, or LRN..."
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-              />
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <input
+                  className="search-input"
+                  style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
+                  placeholder="Name, ID, LRN, or Section..."
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    title="Clear search"
+                    style={{
+                      position: 'absolute',
+                      right: '8px',
+                      background: '#e9ecef',
+                      border: 'none',
+                      color: '#666',
+                      cursor: 'pointer',
+                      borderRadius: '50%',
+                      width: '20px',
+                      height: '20px',
+                      fontSize: '11px',
+                      fontWeight: 'bold',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      lineHeight: '1',
+                    }}
+                  >
+                    x
+                  </button>
+                )}
+              </div>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Grade Level</label>
-              <select value={gradeFilter} onChange={e => setGrade(e.target.value)}>
+              <select
+                value={gradeFilter}
+                onChange={e => {
+                  setGrade(e.target.value);
+                  setSectionFilter('');
+                }}
+              >
                 <option value="">All Grades</option>
                 <option value="completers">Grade 6 &amp; 10 Completers (Certificates)</option>
                 {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
-              <label>Status</label>
+              <label>Section</label>
+              <select value={sectionFilter} onChange={e => setSectionFilter(e.target.value)}>
+                <option value="">All Sections</option>
+                {availableSections.map(sec => (
+                  <option key={sec.key} value={sec.key}>
+                    {gradeFilter && gradeFilter !== 'completers' ? sec.clean : `Grade ${sec.grade_level} — ${sec.clean}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Record Status</label>
               <select value={statusFilter} onChange={e => setStatus(e.target.value)}>
                 <option value="">All Status</option>
                 <option value="complete">Complete</option>
                 <option value="incomplete">Incomplete</option>
                 <option value="graduated">Graduated</option>
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Financial Hold</label>
+              <select value={holdFilter} onChange={e => setHoldFilter(e.target.value)}>
+                <option value="">All Clearance States</option>
+                <option value="clear">Cleared (Printable)</option>
+                <option value="hold">On Financial Hold</option>
               </select>
             </div>
           </div>

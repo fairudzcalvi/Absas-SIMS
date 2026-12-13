@@ -2,7 +2,13 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { formatGradeSection } from '../utils/formatters';
 import { fetchFeeMatrix } from '../utils/feeMatrix';
-import { findMatchedSiblings, findSiblingGrant, isFullTuitionWaiver, isSiblingDiscount } from '../utils/financeRules';
+import {
+  findMatchedSiblings,
+  findSiblingGrant,
+  isFullTuitionWaiver,
+  isSiblingDiscount,
+  calculateProratedGrantValue,
+} from '../utils/financeRules';
 import {
   ASSISTANCE_CATEGORIES,
   ASSISTANCE_STATUS_OPTIONS,
@@ -81,6 +87,10 @@ const EMPTY_ASSIGNMENT_FORM = {
   valid_until: '',
   status: 'Approved',
   remarks: '',
+  is_carried_over: false,
+  prorate_with_transferee: false,
+  previous_school: '',
+  certificate_number: '',
 };
 
 const EMPTY_PROGRAM_FORM = {
@@ -113,8 +123,11 @@ export default function ScholarshipsPage() {
   // Filters
   const [categoryFilter, setCategoryFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [verifiedFilter, setVerifiedFilter] = useState('');
   const [gradeFilter, setGradeFilter] = useState('');
   const [search, setSearch] = useState('');
+  const [programSearch, setProgramSearch] = useState('');
+  const [programStatusFilter, setProgramStatusFilter] = useState('');
 
   // Assign / Edit Student Assistance Modal
   const [assignModal, setAssignModal] = useState(false);
@@ -284,6 +297,8 @@ export default function ScholarshipsPage() {
   const filteredEntries = syEntries.filter(entry => {
     if (categoryFilter && entry.grant_category !== categoryFilter) return false;
     if (statusFilter && entry.status !== statusFilter) return false;
+    if (verifiedFilter === 'verified' && !entry.requirements_verified) return false;
+    if (verifiedFilter === 'pending' && entry.requirements_verified) return false;
     if (gradeFilter && Number(entry.student?.grade_level) !== Number(gradeFilter)) return false;
     if (search.trim()) {
       const q = search.trim().toLowerCase();
@@ -292,10 +307,26 @@ export default function ScholarshipsPage() {
         s ? `${s.first_name || ''} ${s.last_name || ''}` : '',
         s?.lrn_id || '',
         s?.student_id || '',
+        s?.section_name || '',
         entry.assistance_name || '',
         entry.assistance_code || '',
         entry.grant_category || '',
+        entry.previous_school || '',
+        entry.certificate_number || '',
+        entry.remarks || '',
       ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const filteredPrograms = scholarships.filter(s => {
+    if (s.is_archived) return false;
+    if (programStatusFilter === 'active' && s.is_active === false) return false;
+    if (programStatusFilter === 'inactive' && s.is_active !== false) return false;
+    if (programSearch.trim()) {
+      const q = programSearch.trim().toLowerCase();
+      const hay = `${s.name || ''} ${s.code || ''} ${s.description || ''} ${inferGrantCategory(s)}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -329,6 +360,8 @@ export default function ScholarshipsPage() {
     }
     setAssignError('');
     if (entry) {
+      const matchedStudent = students.find(s => String(s.student_record_id) === String(entry.student_record_id));
+      const isCarry = Boolean(entry.is_carried_over || entry.grant_category === 'Carried-Over Grant (Transferee)');
       setEditingEntry(entry);
       setAssignForm({
         student_record_id: String(entry.student_record_id),
@@ -345,6 +378,10 @@ export default function ScholarshipsPage() {
         valid_until: entry.valid_until || currentSy?.end_date || '',
         status: entry.status || 'Approved',
         remarks: entry.remarks || '',
+        is_carried_over: isCarry,
+        prorate_with_transferee: Boolean(entry.prorate_with_transferee ?? isCarry),
+        previous_school: entry.previous_school || matchedStudent?.previous_school || '',
+        certificate_number: entry.certificate_number || '',
       });
     } else {
       const firstActiveSch = scholarships.find(s => !s.is_archived && s.is_active !== false) || null;
@@ -415,6 +452,49 @@ export default function ScholarshipsPage() {
     }
   }
 
+  async function handleVerifyAndApprove(entry) {
+    if (isHistoricalYear || !entry) return;
+    setErrorBanner('');
+    setNotice('');
+    try {
+      const stuIdNum = Number(entry.student_record_id);
+      const syId = currentSy?.id ? String(currentSy.id) : '';
+      const syLabel = currentSy?.year_label || '';
+      const approvedRecord = {
+        ...entry,
+        isDerived: undefined,
+        student: undefined,
+        finance: undefined,
+        matchedSiblings: undefined,
+        school_year_id: entry.school_year_id || (currentSy?.id || null),
+        school_year: entry.school_year || syLabel,
+        requirements_verified: true,
+        status: 'Approved',
+        updated_at: new Date().toISOString(),
+      };
+      const derivedToKeep = syEntries
+        .filter(x => x.isDerived && String(x.student_record_id) === String(stuIdNum) && x.id !== entry.id)
+        .map(d => ({
+          ...d,
+          isDerived: undefined,
+          student: undefined,
+          finance: undefined,
+          matchedSiblings: undefined,
+          id: `asst-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+          school_year_id: syId || d.school_year_id,
+          school_year: syLabel || d.school_year,
+        }));
+      const withoutOld = registryEntries.filter(r => r.id !== entry.id);
+      const nextRegistry = [...withoutOld, ...derivedToKeep, approvedRecord];
+      await persistAndSync(nextRegistry, stuIdNum);
+      await fetchData();
+      const sName = entry.student ? `${entry.student.first_name} ${entry.student.last_name}` : `Student #${stuIdNum}`;
+      setNotice(`Verified and approved "${entry.assistance_name}" for ${sName}. Tuition discount synced with Finance.`);
+    } catch (err) {
+      setErrorBanner(err?.message || 'Failed to verify and approve grant.');
+    }
+  }
+
   async function handleSaveAssignment(e) {
     e.preventDefault();
     setAssignError('');
@@ -447,6 +527,9 @@ export default function ScholarshipsPage() {
         ? editingEntry.id
         : `asst-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
+      const isCarry = Boolean(
+        assignForm.is_carried_over || assignForm.grant_category === 'Carried-Over Grant (Transferee)'
+      );
       const newRecord = {
         id: recordId,
         student_record_id: stuIdNum,
@@ -465,6 +548,10 @@ export default function ScholarshipsPage() {
         valid_until: assignForm.valid_until || '',
         status: assignForm.status,
         remarks: assignForm.remarks.trim(),
+        is_carried_over: isCarry,
+        prorate_with_transferee: isCarry ? Boolean(assignForm.prorate_with_transferee) : false,
+        previous_school: isCarry ? (assignForm.previous_school || '').trim() : '',
+        certificate_number: isCarry ? (assignForm.certificate_number || '').trim() : '',
         updated_at: new Date().toISOString(),
       };
 
@@ -872,6 +959,14 @@ export default function ScholarshipsPage() {
                   </select>
                 </div>
                 <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label>Document Verification</label>
+                  <select className="filter-select" style={{ width: '100%' }} value={verifiedFilter} onChange={e => setVerifiedFilter(e.target.value)}>
+                    <option value="">All Verification States</option>
+                    <option value="verified">Requirements Verified</option>
+                    <option value="pending">Pending Verification</option>
+                  </select>
+                </div>
+                <div className="form-group" style={{ marginBottom: 0 }}>
                   <label>Grade Level</label>
                   <select className="filter-select" style={{ width: '100%' }} value={gradeFilter} onChange={e => setGradeFilter(e.target.value)}>
                     <option value="">All Grades (1–12)</option>
@@ -881,15 +976,61 @@ export default function ScholarshipsPage() {
                   </select>
                 </div>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label>Search Student or Grant</label>
-                  <input
-                    className="search-input"
-                    style={{ width: '100%' }}
-                    placeholder="Name, LRN, code, grant..."
-                    value={search}
-                    onChange={e => setSearch(e.target.value)}
-                  />
+                  <label>Search Student, Grant, or School</label>
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      className="search-input"
+                      style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
+                      placeholder="Name, LRN, code, cert #, prev school..."
+                      value={search}
+                      onChange={e => setSearch(e.target.value)}
+                    />
+                    {search && (
+                      <button
+                        type="button"
+                        onClick={() => setSearch('')}
+                        title="Clear search"
+                        style={{
+                          position: 'absolute',
+                          right: '8px',
+                          background: '#e9ecef',
+                          border: 'none',
+                          color: '#666',
+                          cursor: 'pointer',
+                          borderRadius: '50%',
+                          width: '20px',
+                          height: '20px',
+                          fontSize: '11px',
+                          fontWeight: 'bold',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          lineHeight: '1',
+                        }}
+                      >
+                        x
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {(categoryFilter || statusFilter || verifiedFilter || gradeFilter || search.trim()) && (
+                  <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ height: '38px' }}
+                      onClick={() => {
+                        setCategoryFilter('');
+                        setStatusFilter('');
+                        setVerifiedFilter('');
+                        setGradeFilter('');
+                        setSearch('');
+                      }}
+                    >
+                      Clear Filters
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="table-container">
@@ -933,15 +1074,48 @@ export default function ScholarshipsPage() {
                               <span style={{ display: 'inline-block', background: '#f3f4f6', color: '#374151', padding: '3px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>
                                 {entry.grant_category}
                               </span>
+                              {(entry.is_carried_over || entry.grant_category === 'Carried-Over Grant (Transferee)') && (
+                                <div style={{ fontSize: '10.5px', color: '#92400e', marginTop: '4px', fontWeight: '600' }}>
+                                  Transfer Carry-Over
+                                  {entry.previous_school ? ` (${entry.previous_school})` : ''}
+                                </div>
+                              )}
                             </td>
                             <td>
                               <div style={{ fontWeight: '600' }}>{entry.assistance_name}</div>
                               <div style={{ fontSize: '11px', fontFamily: 'monospace', color: '#666' }}>{entry.assistance_code}</div>
+                              {entry.certificate_number && (
+                                <div style={{ fontSize: '10.5px', color: '#4b5563', marginTop: '2px' }}>
+                                  Cert/Ref: {entry.certificate_number}
+                                </div>
+                              )}
                             </td>
                             <td style={{ fontWeight: '700', color: '#15803d' }}>
                               {entry.discount_type === 'percentage'
                                 ? `${entry.discount_value}% Tuition`
                                 : peso(entry.discount_value)}
+                              {(() => {
+                                const elapsedMonths = Number(entry.finance?.months_elapsed ?? entry.student?.months_elapsed ?? 0);
+                                const isTransf = Boolean(
+                                  entry.finance?.is_transferee_prorated ||
+                                  (entry.student?.student_type === 'Transferee') ||
+                                  entry.is_carried_over
+                                );
+                                if (!isTransf || elapsedMonths <= 0 || !entry.prorate_with_transferee || entry.discount_type === 'percentage') {
+                                  return null;
+                                }
+                                const pr = calculateProratedGrantValue({
+                                  discountType: entry.discount_type,
+                                  discountValue: entry.discount_value,
+                                  monthsElapsed: elapsedMonths,
+                                  prorateWithTransferee: true,
+                                });
+                                return (
+                                  <div style={{ fontSize: '10.5px', color: '#92400e', fontWeight: '600', marginTop: '2px' }}>
+                                    Prorated: {peso(pr.effectiveValue)} ({pr.remainingMonths}/10 mos)
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td style={{ maxWidth: '220px', fontSize: '12px', color: '#444' }}>
                               <div>{entry.eligibility_requirements || '—'}</div>
@@ -984,7 +1158,18 @@ export default function ScholarshipsPage() {
                             </td>
                             <td>
                               {!isHistoricalYear && (
-                                <div style={{ display: 'flex', gap: '6px' }}>
+                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                  {(entry.status === 'Pending' || !entry.requirements_verified) && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      style={{ background: '#166534', color: '#fff', border: 'none', padding: '4px 8px', fontSize: '11px', fontWeight: '700', borderRadius: '6px', cursor: 'pointer' }}
+                                      title="Mark requirements verified, approve grant, and sync discount to Finance"
+                                      onClick={() => handleVerifyAndApprove(entry)}
+                                    >
+                                      Verify &amp; Approve
+                                    </button>
+                                  )}
                                   <button type="button" className="btn btn-secondary btn-sm" title="Edit Assignment" onClick={() => openAssignModal(entry)}>
                                     <IcoEdit />
                                   </button>
@@ -1003,55 +1188,124 @@ export default function ScholarshipsPage() {
               </div>
             </>
           ) : (
-            <div className="table-container" style={{ marginTop: '14px' }}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Code</th>
-                    <th>Program / Voucher Name</th>
-                    <th>Category</th>
-                    <th>Discount Type</th>
-                    <th>Value</th>
-                    <th>Default Eligibility Notes</th>
-                    <th>Status</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {scholarships.filter(s => !s.is_archived).map(sch => (
-                    <tr key={sch.id}>
-                      <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#8B0000' }}>{sch.code}</td>
-                      <td style={{ fontWeight: '600' }}>{sch.name}</td>
-                      <td>{inferGrantCategory(sch)}</td>
-                      <td>{sch.discount_type === 'percentage' ? 'Percentage Waiver' : 'Fixed Amount Grant'}</td>
-                      <td style={{ fontWeight: '700', color: '#15803d' }}>
-                        {sch.discount_type === 'percentage' ? `${sch.discount_value}%` : peso(sch.discount_value)}
-                      </td>
-                      <td style={{ fontSize: '12px', color: '#555' }}>{sch.description || '—'}</td>
-                      <td>
-                        <span style={{
-                          padding: '3px 8px',
-                          borderRadius: '6px',
+            <>
+              <div className="form-grid" style={{ alignItems: 'flex-end', marginTop: '14px', marginBottom: '12px' }}>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label>Program Status</label>
+                  <select className="filter-select" style={{ width: '100%' }} value={programStatusFilter} onChange={e => setProgramStatusFilter(e.target.value)}>
+                    <option value="">All Program Statuses</option>
+                    <option value="active">Active Only</option>
+                    <option value="inactive">Inactive Only</option>
+                  </select>
+                </div>
+                <div className="form-group" style={{ marginBottom: 0 }}>
+                  <label>Search Programs</label>
+                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                    <input
+                      className="search-input"
+                      style={{ width: '100%', paddingRight: programSearch ? '32px' : '10px' }}
+                      placeholder="Program name, code, category..."
+                      value={programSearch}
+                      onChange={e => setProgramSearch(e.target.value)}
+                    />
+                    {programSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setProgramSearch('')}
+                        title="Clear search"
+                        style={{
+                          position: 'absolute',
+                          right: '8px',
+                          background: '#e9ecef',
+                          border: 'none',
+                          color: '#666',
+                          cursor: 'pointer',
+                          borderRadius: '50%',
+                          width: '20px',
+                          height: '20px',
                           fontSize: '11px',
-                          fontWeight: '700',
-                          background: sch.is_active !== false ? '#dcfce7' : '#f3f4f6',
-                          color: sch.is_active !== false ? '#166534' : '#6b7280',
-                        }}>
-                          {sch.is_active !== false ? 'Active' : 'Inactive'}
-                        </span>
-                      </td>
-                      <td>
-                        {!isHistoricalYear && (
-                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => openProgramModal(sch)} title="Edit Program">
-                            <IcoEdit />
-                          </button>
-                        )}
-                      </td>
+                          fontWeight: 'bold',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          lineHeight: '1',
+                        }}
+                      >
+                        x
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {(programStatusFilter || programSearch.trim()) && (
+                  <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ height: '38px' }}
+                      onClick={() => {
+                        setProgramStatusFilter('');
+                        setProgramSearch('');
+                      }}
+                    >
+                      Clear Filters
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="table-container" style={{ marginTop: '6px' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Code</th>
+                      <th>Program / Voucher Name</th>
+                      <th>Category</th>
+                      <th>Discount Type</th>
+                      <th>Value</th>
+                      <th>Default Eligibility Notes</th>
+                      <th>Status</th>
+                      <th>Actions</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {filteredPrograms.length === 0 ? (
+                      <tr><td colSpan={8} className="empty-message">No scholarship or voucher programs match your filters.</td></tr>
+                    ) : (
+                      filteredPrograms.map(sch => (
+                        <tr key={sch.id}>
+                          <td style={{ fontFamily: 'monospace', fontWeight: '700', color: '#8B0000' }}>{sch.code}</td>
+                          <td style={{ fontWeight: '600' }}>{sch.name}</td>
+                          <td>{inferGrantCategory(sch)}</td>
+                          <td>{sch.discount_type === 'percentage' ? 'Percentage Waiver' : 'Fixed Amount Grant'}</td>
+                          <td style={{ fontWeight: '700', color: '#15803d' }}>
+                            {sch.discount_type === 'percentage' ? `${sch.discount_value}%` : peso(sch.discount_value)}
+                          </td>
+                          <td style={{ fontSize: '12px', color: '#555' }}>{sch.description || '—'}</td>
+                          <td>
+                            <span style={{
+                              padding: '3px 8px',
+                              borderRadius: '6px',
+                              fontSize: '11px',
+                              fontWeight: '700',
+                              background: sch.is_active !== false ? '#dcfce7' : '#f3f4f6',
+                              color: sch.is_active !== false ? '#166534' : '#6b7280',
+                            }}>
+                              {sch.is_active !== false ? 'Active' : 'Inactive'}
+                            </span>
+                          </td>
+                          <td>
+                            {!isHistoricalYear && (
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openProgramModal(sch)} title="Edit Program">
+                                <IcoEdit />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       </div>
@@ -1120,7 +1374,22 @@ export default function ScholarshipsPage() {
 
                   <div className="form-group">
                     <label>Beneficiary Category *</label>
-                    <select value={assignForm.grant_category} onChange={e => setAssignForm(f => ({ ...f, grant_category: e.target.value }))} required>
+                    <select
+                      value={assignForm.grant_category}
+                      onChange={e => {
+                        const cat = e.target.value;
+                        const carry = cat === 'Carried-Over Grant (Transferee)';
+                        const pickedStu = students.find(st => String(st.student_record_id) === String(assignForm.student_record_id));
+                        setAssignForm(f => ({
+                          ...f,
+                          grant_category: cat,
+                          is_carried_over: carry,
+                          prorate_with_transferee: carry ? Boolean(pickedStu?.student_type === 'Transferee' || f.prorate_with_transferee) : f.prorate_with_transferee,
+                          previous_school: carry && !f.previous_school ? (pickedStu?.previous_school || '') : f.previous_school,
+                        }));
+                      }}
+                      required
+                    >
                       {ASSISTANCE_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
                     </select>
                   </div>
@@ -1208,6 +1477,59 @@ export default function ScholarshipsPage() {
                   />
                   Eligibility requirements verified and on file
                 </label>
+
+                {(assignForm.grant_category === 'Carried-Over Grant (Transferee)' || assignForm.is_carried_over) && (
+                  <div style={{ padding: '12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', marginBottom: '12px' }}>
+                    <div style={{ fontSize: '12px', fontWeight: '700', color: '#92400e', marginBottom: '8px' }}>
+                      Carried-Over Transferee Scholarship Details
+                    </div>
+                    <div className="form-grid" style={{ gap: '10px' }}>
+                      <div className="form-group" style={{ marginBottom: 0 }}>
+                        <label>Previous School Name</label>
+                        <input
+                          value={assignForm.previous_school}
+                          onChange={e => setAssignForm(f => ({ ...f, previous_school: e.target.value }))}
+                          placeholder="Name of previous school"
+                        />
+                      </div>
+                      <div className="form-group" style={{ marginBottom: 0 }}>
+                        <label>Prior Grant Certificate / Reference #</label>
+                        <input
+                          value={assignForm.certificate_number}
+                          onChange={e => setAssignForm(f => ({ ...f, certificate_number: e.target.value }))}
+                          placeholder="ESC / QVR / Endorsement Ref #"
+                        />
+                      </div>
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#78350f', cursor: 'pointer', marginTop: '10px' }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(assignForm.prorate_with_transferee)}
+                        onChange={e => setAssignForm(f => ({ ...f, prorate_with_transferee: e.target.checked }))}
+                        style={{ width: 'auto' }}
+                      />
+                      Prorate fixed-amount benefit across remaining school months for Transferees
+                    </label>
+                    {assignForm.prorate_with_transferee && assignForm.discount_type === 'fixed_amount' && Number(assignForm.discount_value) > 0 && (() => {
+                      const pickedStudent = students.find(st => String(st.student_record_id) === String(assignForm.student_record_id));
+                      if (!pickedStudent) return null;
+                      const finRec = finances.find(x => String(x.student_record_id) === String(pickedStudent.student_record_id));
+                      const elapsedM = Number(finRec?.months_elapsed ?? pickedStudent.months_elapsed ?? 0);
+                      if (elapsedM <= 0) return null;
+                      const pr = calculateProratedGrantValue({
+                        discountType: assignForm.discount_type,
+                        discountValue: assignForm.discount_value,
+                        monthsElapsed: elapsedM,
+                        prorateWithTransferee: true,
+                      });
+                      return (
+                        <div style={{ marginTop: '6px', fontSize: '11.5px', color: '#92400e', fontWeight: '600' }}>
+                          Effective Prorated Grant ({pr.remainingMonths}/10 mos): {peso(pr.effectiveValue)} (from annual {peso(pr.originalValue)})
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
 
                 <div className="form-group" style={{ marginBottom: 0 }}>
                   <label>Committee / Admin Remarks</label>

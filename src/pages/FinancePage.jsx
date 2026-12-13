@@ -1574,7 +1574,7 @@ export default function FinancePage() {
                         {formatGradeSection(acc.gradeLevel, acc.sectionName)} {acc.strand ? `(${acc.strand.strand_code})` : ''}
                       </td>
                       <td>
-                        {acc.scholarship || acc.secondaryScholarship || (acc.siblingInfo?.eligible && !acc.siblingInfo?.alreadyHasSibling) ? (
+                        {acc.scholarship || acc.secondaryScholarship || (acc.discountBreakdown && acc.discountBreakdown.length > 0) || (acc.siblingInfo?.eligible && !acc.siblingInfo?.alreadyHasSibling) ? (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
                             {acc.scholarship && (
                               <span style={styles.badgeScholarship}>
@@ -1586,6 +1586,31 @@ export default function FinancePage() {
                                 + {acc.secondaryScholarship.code} ({acc.secondaryScholarship.discount_type === 'percentage' ? `${acc.secondaryScholarship.discount_value}%` : `₱${acc.secondaryScholarship.discount_value}`})
                               </span>
                             )}
+                            {(acc.discountBreakdown || [])
+                              .filter(b => {
+                                const bCode = String(b.code || '').toLowerCase();
+                                const pCode = String(acc.scholarship?.code || '').toLowerCase();
+                                const sCode = String(acc.secondaryScholarship?.code || '').toLowerCase();
+                                return b.is_carried_over || (bCode && bCode !== pCode && bCode !== sCode) || (!acc.scholarship && !acc.secondaryScholarship);
+                              })
+                              .map((b, bIdx) => (
+                                <span
+                                  key={`${b.code || 'grant'}-${bIdx}`}
+                                  title={
+                                    b.is_carried_over
+                                      ? `Carried-Over from ${b.previous_school || 'previous school'}${b.certificate_number ? ` | Ref: ${b.certificate_number}` : ''}`
+                                      : (b.name || 'Financial Assistance Grant')
+                                  }
+                                  style={{
+                                    ...styles.badgeScholarship,
+                                    background: b.is_carried_over ? '#fef3c7' : '#dcfce7',
+                                    color: b.is_carried_over ? '#92400e' : '#166534',
+                                    borderColor: b.is_carried_over ? '#fde68a' : '#86efac',
+                                  }}
+                                >
+                                  {b.is_carried_over ? 'Carried-Over: ' : ''}{b.code || b.name} ({b.type === 'percentage' ? `${b.value}%` : `₱${Number(b.amount ?? b.value ?? 0).toLocaleString()}`})
+                                </span>
+                              ))}
                             {acc.siblingInfo?.eligible && !acc.siblingInfo?.alreadyHasSibling && (
                               <button
                                 type="button"

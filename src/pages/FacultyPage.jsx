@@ -205,6 +205,7 @@ export default function FacultyPage() {
   // Filters
   const [deptFilter, setDeptFilter]         = useState('');
   const [positionFilter, setPositionFilter] = useState('');
+  const [roleFilter, setRoleFilter]         = useState('');
   const [statusTab, setStatusTab]           = useState('active'); // 'active' | 'archived' | 'all'
   const [search, setSearch]                 = useState('');
 
@@ -325,6 +326,13 @@ export default function FacultyPage() {
 
     // Position filter
     if (positionFilter && f.position !== positionFilter) return false;
+
+    // Role / Authorization filter
+    if (roleFilter === 'coverage') {
+      if (!f.coverage_authorized) return false;
+    } else if (roleFilter && (f.role || 'Teacher') !== roleFilter) {
+      return false;
+    }
 
     // Search query
     if (search) {
@@ -808,6 +816,17 @@ export default function FacultyPage() {
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Role / Authorization</label>
+              <select className="filter-select" style={{ width: '100%' }} value={roleFilter} onChange={e => setRoleFilter(e.target.value)}>
+                <option value="">All Roles</option>
+                <option value="Teacher">Teacher</option>
+                <option value="Adviser">Adviser</option>
+                <option value="Both">Both (Teacher &amp; Adviser)</option>
+                <option value="Administrator">Administrator</option>
+                <option value="coverage">Coverage Authorized</option>
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Directory</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
@@ -848,6 +867,23 @@ export default function FacultyPage() {
                 )}
               </div>
             </div>
+            {(deptFilter || positionFilter || roleFilter || search.trim()) && (
+              <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ height: '38px' }}
+                  onClick={() => {
+                    setDeptFilter('');
+                    setPositionFilter('');
+                    setRoleFilter('');
+                    setSearch('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

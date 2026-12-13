@@ -186,7 +186,9 @@ export default function StudentsPage() {
 
   // Filters
   const [gradeFilter, setGradeFilter] = useState('');
+  const [sectionFilter, setSectionFilter] = useState('');
   const [genderFilter, setGenderFilter] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
   const [syFilter, setSyFilter] = useState('');
   const [statusTab, setStatusTab] = useState('active'); // 'active' | 'archived' | 'all'
   const [search, setSearch] = useState('');
@@ -433,6 +435,15 @@ export default function StudentsPage() {
 
     // Grade filter
     if (gradeFilter && Number(s.grade_level) !== Number(gradeFilter)) return false;
+
+    // Section filter
+    if (sectionFilter) {
+      const cleanSec = cleanSectionName(s.section_name, s.grade_level);
+      if (`${s.grade_level}::${cleanSec}` !== sectionFilter) return false;
+    }
+
+    // Student / Enrollment type filter
+    if (typeFilter && (s.student_type || 'New Enrollee') !== typeFilter) return false;
 
     // Gender filter
     if (genderFilter && (s.gender ?? '').toLowerCase() !== genderFilter.toLowerCase()) return false;
@@ -1158,9 +1169,46 @@ export default function StudentsPage() {
           <div className="form-grid" style={{ alignItems: 'flex-end', marginTop: '14px' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Grade Level</label>
-              <select className="filter-select" style={{ width: '100%' }} value={gradeFilter} onChange={e => setGradeFilter(e.target.value)}>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={gradeFilter}
+                onChange={e => {
+                  setGradeFilter(e.target.value);
+                  setSectionFilter('');
+                }}
+              >
                 <option value="">All Grade Levels (1–12)</option>
                 {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Section</label>
+              <select className="filter-select" style={{ width: '100%' }} value={sectionFilter} onChange={e => setSectionFilter(e.target.value)}>
+                <option value="">All Sections</option>
+                {(() => {
+                  const seen = new Set();
+                  return [
+                    ...sections.map(sc => ({ grade_level: sc.grade_level, section_name: sc.section_name })),
+                    ...students.map(st => ({ grade_level: st.grade_level, section_name: st.section_name })),
+                  ]
+                    .filter(item => item.section_name && (!gradeFilter || Number(item.grade_level) === Number(gradeFilter)))
+                    .map(item => {
+                      const clean = cleanSectionName(item.section_name, item.grade_level);
+                      return { key: `${item.grade_level}::${clean}`, grade_level: Number(item.grade_level), clean };
+                    })
+                    .filter(item => {
+                      if (!item.clean || seen.has(item.key)) return false;
+                      seen.add(item.key);
+                      return true;
+                    })
+                    .sort((a, b) => a.grade_level - b.grade_level || a.clean.localeCompare(b.clean))
+                    .map(item => (
+                      <option key={item.key} value={item.key}>
+                        {gradeFilter ? item.clean : `Grade ${item.grade_level} — ${item.clean}`}
+                      </option>
+                    ));
+                })()}
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
@@ -1169,6 +1217,17 @@ export default function StudentsPage() {
                 <option value="">All Genders</option>
                 <option value="Male">Male</option>
                 <option value="Female">Female</option>
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Student Type</label>
+              <select className="filter-select" style={{ width: '100%' }} value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>
+                <option value="">All Types</option>
+                <option value="New Enrollee">New Enrollee</option>
+                <option value="Continuing">Continuing</option>
+                <option value="Repeater">Repeater</option>
+                <option value="Transferee">Transferee</option>
+                <option value="Returnee">Returnee</option>
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
@@ -1223,6 +1282,25 @@ export default function StudentsPage() {
                 )}
               </div>
             </div>
+            {(gradeFilter || sectionFilter || genderFilter || typeFilter || syFilter || search.trim()) && (
+              <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ height: '38px' }}
+                  onClick={() => {
+                    setGradeFilter('');
+                    setSectionFilter('');
+                    setGenderFilter('');
+                    setTypeFilter('');
+                    setSyFilter('');
+                    setSearch('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

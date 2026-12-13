@@ -8,9 +8,16 @@ import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
 import {
   NO_REFUND_DISCLAIMER,
   calculateProratedTuition,
+  calculateProratedGrantValue,
   calculateStackedDiscount,
   resolveAutoSiblingEligibility,
 } from '../utils/financeRules';
+import {
+  fetchAssistanceRegistry,
+  saveAssistanceRegistry,
+  syncStudentAssistanceToFinance,
+  inferGrantCategory,
+} from '../utils/assistanceRegistry';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
 function IcoEnrollment() {
@@ -113,16 +120,24 @@ const INITIAL_WIZARD_FORM = {
   strand_id:          '',
   section_id:         '',
   section_name:       '',
-  scholarship_id:           '',
-  secondary_scholarship_id: '',
-  enrollment_type:          'New Enrollee',
-  previous_school:          '',
-  previous_school_address:  '',
-  last_grade_completed:     '',
-  last_school_year:         '',
-  months_elapsed:           0,
-  is_repeater:              false,
-  completion_confirmed:     false,
+  scholarship_id:                  '',
+  secondary_scholarship_id:        '',
+  enrollment_type:                 'New Enrollee',
+  previous_school:                 '',
+  previous_school_address:         '',
+  last_grade_completed:            '',
+  last_school_year:                '',
+  months_elapsed:                  0,
+  has_prior_scholarship:           false,
+  prior_scholarship_name:          '',
+  prior_scholarship_category:      'Carried-Over Grant (Transferee)',
+  prior_scholarship_ref:           '',
+  prior_scholarship_discount_type: 'fixed_amount',
+  prior_scholarship_value:         '',
+  prior_scholarship_status:        'Pending',
+  prior_scholarship_prorate:       true,
+  is_repeater:                     false,
+  completion_confirmed:            false,
   requirements: {
     psa_birth_cert:   false,
     form_138:         false,
@@ -150,10 +165,11 @@ export default function EnrollmentPage() {
   const [dbNotice, setDbNotice]         = useState('');
 
   // Filters
-  const [gradeFilter, setGradeFilter]   = useState('');
-  const [typeFilter, setTypeFilter]     = useState('');
-  const [statusFilter] = useState('All');
-  const [search, setSearch]             = useState('');
+  const [gradeFilter, setGradeFilter]     = useState('');
+  const [sectionFilter, setSectionFilter] = useState('');
+  const [typeFilter, setTypeFilter]       = useState('');
+  const [statusFilter, setStatusFilter]   = useState('All');
+  const [search, setSearch]               = useState('');
 
   // Intake Wizard Modal
   const [wizardOpen, setWizardOpen]   = useState(false);
@@ -264,22 +280,55 @@ export default function EnrollmentPage() {
   /* Filtered Enrollments */
   const filteredEnrollments = enrollments.filter(e => {
     const student = students.find(s => s.student_record_id === e.student_record_id);
+    const section = sections.find(sec => sec.id === e.section_id);
+    const secClean = cleanSectionName(section?.section_name || (!isHistoricalYear ? student?.section_name : ''), e.grade_level);
     const effType = getEffectiveEnrollmentType(e);
 
     if (gradeFilter && Number(e.grade_level) !== Number(gradeFilter)) return false;
+    if (sectionFilter && `${e.grade_level}::${secClean}` !== sectionFilter) return false;
     if (typeFilter && effType !== typeFilter) return false;
     if (statusFilter !== 'All' && e.enrollment_status !== statusFilter) return false;
 
-    if (search) {
-      const q = search.toLowerCase();
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
       const name = student ? `${student.first_name || ''} ${student.last_name || ''}`.toLowerCase() : '';
       const stuId = student ? (student.student_id || '').toLowerCase() : '';
       const lrn = student ? (student.lrn_id || '').toLowerCase() : '';
-      if (!name.includes(q) && !stuId.includes(q) && !lrn.includes(q)) return false;
+      const prevSchool = (e.previous_school || student?.previous_school || '').toLowerCase();
+      if (
+        !name.includes(q) &&
+        !stuId.includes(q) &&
+        !lrn.includes(q) &&
+        !secClean.toLowerCase().includes(q) &&
+        !prevSchool.includes(q)
+      ) {
+        return false;
+      }
     }
 
     return true;
   });
+
+  const filterSectionOptions = (() => {
+    const list = sections.filter(sec => {
+      if (sec.status && sec.status !== 'Active') return false;
+      if (gradeFilter && Number(sec.grade_level) !== Number(gradeFilter)) return false;
+      return true;
+    });
+    const seen = new Set();
+    return list
+      .map(sec => {
+        const clean = cleanSectionName(sec.section_name, sec.grade_level);
+        const key = `${sec.grade_level}::${clean}`;
+        return { key, grade_level: Number(sec.grade_level), clean };
+      })
+      .filter(item => {
+        if (!item.clean || seen.has(item.key)) return false;
+        seen.add(item.key);
+        return true;
+      })
+      .sort((a, b) => a.grade_level - b.grade_level || a.clean.localeCompare(b.clean));
+  })();
 
   const enrolledInSySet = new Set(activeSyEnrollments.map(e => e.student_record_id));
   const siblingCandidatePool = students.filter(s => {
@@ -397,13 +446,21 @@ export default function EnrollmentPage() {
       enrollment_type:          repeaterMode ? 'Repeater' : 'Continuing',
       is_repeater:              repeaterMode,
       completion_confirmed:     false,
-      previous_school:          student.previous_school || '',
-      previous_school_address:  student.previous_school_address || '',
-      last_grade_completed:     student.last_grade_completed || '',
-      last_school_year:         student.last_school_year || '',
-      months_elapsed:           Number(student.months_elapsed || 0),
-      requirements:             { ...INITIAL_WIZARD_FORM.requirements },
-      remarks:                  '',
+      previous_school:                 student.previous_school || '',
+      previous_school_address:         student.previous_school_address || '',
+      last_grade_completed:            student.last_grade_completed || '',
+      last_school_year:                student.last_school_year || '',
+      months_elapsed:                  Number(student.months_elapsed || 0),
+      has_prior_scholarship:           false,
+      prior_scholarship_name:          '',
+      prior_scholarship_category:      'Carried-Over Grant (Transferee)',
+      prior_scholarship_ref:           '',
+      prior_scholarship_discount_type: 'fixed_amount',
+      prior_scholarship_value:         '',
+      prior_scholarship_status:        'Pending',
+      prior_scholarship_prorate:       true,
+      requirements:                    { ...INITIAL_WIZARD_FORM.requirements },
+      remarks:                         '',
     }));
     setWizardError('');
     setSiblingOptOut(false);
@@ -835,12 +892,14 @@ export default function EnrollmentPage() {
         const netNewDue = Math.max(0, (proratedTuition + base.misc) - stacked.discount);
         const initStatus = netNewDue <= 0 ? 'paid' : 'unpaid';
 
+        let freshFinanceRow = null;
         if (!finCheck.data || finCheck.data.length === 0) {
-          let insFin = await supabase.from('student_finances').insert([{ ...finFull, amount_paid: 0, status: initStatus }]);
+          let insFin = await supabase.from('student_finances').insert([{ ...finFull, amount_paid: 0, status: initStatus }]).select().maybeSingle();
           if (insFin.error && /column|schema cache|42703/i.test(insFin.error.message || '')) {
-            insFin = await supabase.from('student_finances').insert([{ ...finCore, amount_paid: 0, status: initStatus }]);
+            insFin = await supabase.from('student_finances').insert([{ ...finCore, amount_paid: 0, status: initStatus }]).select().maybeSingle();
           }
           if (insFin.error) throw insFin.error;
+          freshFinanceRow = insFin.data || { ...finFull, amount_paid: 0, status: initStatus };
         } else {
           const exFin = finCheck.data[0];
           const paidAmt = Number(exFin.amount_paid || 0);
@@ -850,13 +909,121 @@ export default function EnrollmentPage() {
           const keyVal = exFin.finance_id || exFin.id;
           let updFin = supabase.from('student_finances').update({ ...finFull, status: updSt });
           updFin = keyVal ? updFin.eq(keyCol, keyVal) : updFin.eq('student_record_id', targetRecordId);
-          let updFinRes = await updFin;
+          let updFinRes = await updFin.select().maybeSingle();
           if (updFinRes.error && /column|schema cache|42703/i.test(updFinRes.error.message || '')) {
             let fbFin = supabase.from('student_finances').update({ ...finCore, status: updSt });
             fbFin = keyVal ? fbFin.eq(keyCol, keyVal) : fbFin.eq('student_record_id', targetRecordId);
-            updFinRes = await fbFin;
+            updFinRes = await fbFin.select().maybeSingle();
           }
           if (updFinRes.error) throw updFinRes.error;
+          freshFinanceRow = updFinRes.data || { ...exFin, ...finFull, status: updSt };
+        }
+
+        // Persist Transferee Carried-Over Scholarship into the Financial Assistance Registry
+        const hasCarriedOverGrant =
+          isTransferee &&
+          Boolean(wizardForm.has_prior_scholarship) &&
+          Boolean(wizardForm.prior_scholarship_name?.trim()) &&
+          Number(wizardForm.prior_scholarship_value) > 0;
+
+        if (hasCarriedOverGrant) {
+          const existingRegistry = await fetchAssistanceRegistry(supabase);
+          const carryId = `CARRY-${targetRecordId}-${syId || 'active'}`;
+          const cleanName = wizardForm.prior_scholarship_name.trim();
+          const codeSlug = cleanName.replace(/[^A-Za-z0-9]/g, '').slice(0, 8).toUpperCase() || 'GRANT';
+          const isApprovedOnIntake = wizardForm.prior_scholarship_status === 'Approved';
+          const carryEntry = {
+            id: carryId,
+            student_record_id: Number(targetRecordId),
+            school_year_id: syId ? Number(syId) : null,
+            school_year_label: syLabel,
+            scholarship_id: null,
+            grant_category: wizardForm.prior_scholarship_category || 'Carried-Over Grant (Transferee)',
+            assistance_name: cleanName,
+            assistance_code: `CARRY-${codeSlug}`,
+            discount_type: wizardForm.prior_scholarship_discount_type === 'percentage' ? 'percentage' : 'fixed_amount',
+            discount_value: Math.max(0, Number(wizardForm.prior_scholarship_value) || 0),
+            eligibility_requirements: wizardForm.prior_scholarship_ref?.trim()
+              ? `Prior School Grant Certificate / Ref: ${wizardForm.prior_scholarship_ref.trim()}`
+              : 'Transfer Certificate / Previous School Scholarship Endorsement',
+            requirements_verified: isApprovedOnIntake,
+            validity_period: 'Full School Year',
+            valid_from: '',
+            valid_until: '',
+            status: isApprovedOnIntake ? 'Approved' : 'Pending',
+            is_carried_over: true,
+            prorate_with_transferee: Boolean(wizardForm.prior_scholarship_prorate),
+            previous_school: wizardForm.previous_school?.trim() || '',
+            certificate_number: wizardForm.prior_scholarship_ref?.trim() || '',
+            remarks: wizardForm.previous_school?.trim()
+              ? `Carried over from ${wizardForm.previous_school.trim()}`
+              : 'Carried over from previous school',
+            updated_at: new Date().toISOString(),
+          };
+
+          let nextRegistry = existingRegistry.filter(a => String(a.id) !== carryId);
+          nextRegistry.push(carryEntry);
+
+          // Keep Step 3 catalog scholarships mirrored in registry so verifying carried-over grants preserves stacking
+          [priSch, secSch].filter(Boolean).forEach((schObj, idx) => {
+            const existsInReg = nextRegistry.some(
+              a =>
+                String(a.student_record_id) === String(targetRecordId) &&
+                String(a.school_year_id || '') === String(syId || '') &&
+                String(a.scholarship_id || '') === String(schObj.id)
+            );
+            if (!existsInReg) {
+              nextRegistry.push({
+                id: `ENR-${targetRecordId}-${syId || 'active'}-${schObj.id}-${idx}`,
+                student_record_id: Number(targetRecordId),
+                school_year_id: syId ? Number(syId) : null,
+                school_year_label: syLabel,
+                scholarship_id: Number(schObj.id),
+                grant_category: inferGrantCategory(schObj),
+                assistance_name: schObj.name,
+                assistance_code: schObj.code || 'GRANT',
+                discount_type: schObj.discount_type === 'fixed_amount' ? 'fixed_amount' : 'percentage',
+                discount_value: Number(schObj.discount_value || 0),
+                eligibility_requirements: 'Selected during Enrollment Intake',
+                requirements_verified: true,
+                validity_period: 'Full School Year',
+                valid_from: '',
+                valid_until: '',
+                status: 'Approved',
+                remarks: 'Recorded at enrollment intake',
+                updated_at: new Date().toISOString(),
+              });
+            }
+          });
+
+          await saveAssistanceRegistry(supabase, nextRegistry);
+
+          if (isApprovedOnIntake && syId) {
+            await syncStudentAssistanceToFinance({
+              supabase,
+              student: {
+                student_record_id: targetRecordId,
+                grade_level: gradeNum,
+                student_type: wizardForm.enrollment_type,
+                months_elapsed: elapsedMonths,
+                previous_school: wizardForm.previous_school?.trim() || '',
+                scholarship_id: priSch?.id || null,
+                secondary_scholarship_id: secSch?.id || null,
+              },
+              enrollment: newEnrollment || {
+                grade_level: gradeNum,
+                enrollment_type: wizardForm.enrollment_type,
+                months_elapsed: elapsedMonths,
+                previous_school: wizardForm.previous_school?.trim() || '',
+              },
+              financeRow: freshFinanceRow,
+              schoolYear: { id: syId, year_label: syLabel },
+              isActiveSchoolYear: true,
+              syAssignments: nextRegistry.filter(a => String(a.school_year_id) === String(syId)),
+              scholarships,
+              feeMatrix,
+            });
+          }
         }
       }
 
@@ -1038,9 +1205,28 @@ export default function EnrollmentPage() {
           <div className="form-grid" style={{ alignItems: 'flex-end', marginTop: '14px' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Grade Level</label>
-              <select className="filter-select" style={{ width: '100%' }} value={gradeFilter} onChange={e => setGradeFilter(e.target.value)}>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={gradeFilter}
+                onChange={e => {
+                  setGradeFilter(e.target.value);
+                  setSectionFilter('');
+                }}
+              >
                 <option value="">All Grade Levels (1–12)</option>
                 {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Section</label>
+              <select className="filter-select" style={{ width: '100%' }} value={sectionFilter} onChange={e => setSectionFilter(e.target.value)}>
+                <option value="">All Sections</option>
+                {filterSectionOptions.map(sec => (
+                  <option key={sec.key} value={sec.key}>
+                    {gradeFilter ? sec.clean : `Grade ${sec.grade_level} — ${sec.clean}`}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
@@ -1055,12 +1241,23 @@ export default function EnrollmentPage() {
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Enrollment Status</label>
+              <select className="filter-select" style={{ width: '100%' }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+                <option value="All">All Statuses</option>
+                <option value="Enrolled">Enrolled</option>
+                <option value="Approved">Approved</option>
+                <option value="Pending">Pending</option>
+                <option value="Dropped">Dropped</option>
+                <option value="Transferred Out">Transferred Out</option>
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Enrollees</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
                   className="search-input"
                   style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
-                  placeholder="Student name, LRN, or Section..."
+                  placeholder="Name, LRN, Section, Previous School..."
                   value={search}
                   onChange={e => setSearch(e.target.value)}
                 />
@@ -1095,6 +1292,24 @@ export default function EnrollmentPage() {
                 )}
               </div>
             </div>
+            {(gradeFilter || sectionFilter || typeFilter || statusFilter !== 'All' || search.trim()) && (
+              <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ height: '38px' }}
+                  onClick={() => {
+                    setGradeFilter('');
+                    setSectionFilter('');
+                    setTypeFilter('');
+                    setStatusFilter('All');
+                    setSearch('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1594,6 +1809,113 @@ export default function EnrollmentPage() {
                           </div>
                         </div>
                       </div>
+
+                      <div style={{ marginTop: '12px', padding: '12px', background: '#ffffff', border: '1px solid #fcd34d', borderRadius: '6px' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: '700', fontSize: '13px', color: '#78350f', marginBottom: wizardForm.has_prior_scholarship ? '10px' : '4px' }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(wizardForm.has_prior_scholarship)}
+                            onChange={e => setWizardForm(f => ({ ...f, has_prior_scholarship: e.target.checked }))}
+                            style={{ width: 'auto' }}
+                          />
+                          Student had a scholarship / voucher grant at previous school
+                        </label>
+                        <div style={{ fontSize: '11px', color: '#6b7280', marginBottom: wizardForm.has_prior_scholarship ? '10px' : 0 }}>
+                          Prior-school grants (e.g., DepEd ESC Transfer, SHS QVR, Academic Grant) are logged for Registrar verification. Only Verified/Approved grants deduct from tuition.
+                        </div>
+                        {wizardForm.has_prior_scholarship && (
+                          <div className="form-grid" style={{ gap: '10px' }}>
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                              <label>Previous School Grant / Voucher Name *</label>
+                              <input
+                                value={wizardForm.prior_scholarship_name}
+                                onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_name: e.target.value }))}
+                                placeholder="e.g. DepEd ESC Transfer / SHS QVR"
+                              />
+                            </div>
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                              <label>Certificate / Reference No.</label>
+                              <input
+                                value={wizardForm.prior_scholarship_ref}
+                                onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_ref: e.target.value }))}
+                                placeholder="e.g. ESC-2026-00412 or Transfer Cert #"
+                              />
+                            </div>
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                              <label>Grant Value Type</label>
+                              <select
+                                value={wizardForm.prior_scholarship_discount_type}
+                                onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_discount_type: e.target.value }))}
+                              >
+                                <option value="fixed_amount">Fixed Annual Amount (PHP)</option>
+                                <option value="percentage">Percentage (% of Tuition)</option>
+                              </select>
+                            </div>
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                              <label>
+                                {wizardForm.prior_scholarship_discount_type === 'percentage'
+                                  ? 'Grant Percentage (%) *'
+                                  : 'Annual Grant Amount (PHP) *'}
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                max={wizardForm.prior_scholarship_discount_type === 'percentage' ? '100' : undefined}
+                                step="0.01"
+                                value={wizardForm.prior_scholarship_value}
+                                onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_value: e.target.value }))}
+                                placeholder={wizardForm.prior_scholarship_discount_type === 'percentage' ? 'e.g. 50' : 'e.g. 9000'}
+                              />
+                            </div>
+                            <div className="form-group" style={{ marginBottom: 0 }}>
+                              <label>Verification Status</label>
+                              <select
+                                value={wizardForm.prior_scholarship_status}
+                                onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_status: e.target.value }))}
+                              >
+                                <option value="Pending">Pending Verification (Hold Discount Until Verified)</option>
+                                <option value="Approved">Verified &amp; Approved (Apply to Tuition Now)</option>
+                              </select>
+                            </div>
+                            <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'center' }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', color: '#374151', marginTop: '18px' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(wizardForm.prior_scholarship_prorate)}
+                                  onChange={e => setWizardForm(f => ({ ...f, prior_scholarship_prorate: e.target.checked }))}
+                                  style={{ width: 'auto' }}
+                                />
+                                Prorate fixed grant across {10 - Math.min(9, Math.max(0, Number(wizardForm.months_elapsed) || 0))}/10 remaining months
+                              </label>
+                            </div>
+                            {Number(wizardForm.prior_scholarship_value) > 0 && (
+                              <div style={{ gridColumn: '1 / -1', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '8px 10px', fontSize: '12px', color: '#1e293b' }}>
+                                {(() => {
+                                  const pr = calculateProratedGrantValue({
+                                    discountType: wizardForm.prior_scholarship_discount_type,
+                                    discountValue: wizardForm.prior_scholarship_value,
+                                    monthsElapsed: wizardForm.months_elapsed,
+                                    prorateWithTransferee: wizardForm.prior_scholarship_prorate,
+                                  });
+                                  const valLabel = wizardForm.prior_scholarship_discount_type === 'percentage'
+                                    ? `${pr.effectiveValue}% of prorated tuition`
+                                    : pr.wasProrated
+                                      ? `₱${pr.effectiveValue.toLocaleString()} (prorated ${pr.remainingMonths}/10 mos from ₱${pr.originalValue.toLocaleString()}/yr)`
+                                      : `₱${pr.effectiveValue.toLocaleString()}`;
+                                  return (
+                                    <span>
+                                      <strong>Computed Grant Benefit:</strong> {valLabel} &mdash;{' '}
+                                      {wizardForm.prior_scholarship_status === 'Approved'
+                                        ? 'Verified: will be deducted from assessment upon submission.'
+                                        : 'Pending: logged in Scholarships & Grants for verification (₱0 deducted until approved).'}
+                                    </span>
+                                  );
+                                })()}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1806,10 +2128,30 @@ export default function EnrollmentPage() {
                         {(() => {
                           const base = getBaseFees(wizardForm.grade_level, feeMatrix);
                           const { remainingMonths, proratedTuition } = calculateProratedTuition(base.tuition, wizardForm.months_elapsed);
+                          const prGrant = wizardForm.has_prior_scholarship && Number(wizardForm.prior_scholarship_value) > 0
+                            ? calculateProratedGrantValue({
+                                discountType: wizardForm.prior_scholarship_discount_type,
+                                discountValue: wizardForm.prior_scholarship_value,
+                                monthsElapsed: wizardForm.months_elapsed,
+                                prorateWithTransferee: wizardForm.prior_scholarship_prorate,
+                              })
+                            : null;
                           return (
                             <div>
                               <strong>Prorated Tuition Assessment:</strong> Base ₱{Number(base.tuition).toLocaleString()} &times; ({remainingMonths}/10 mos) ={' '}
                               <strong>₱{Number(proratedTuition).toLocaleString()}</strong> + Misc ₱{Number(base.misc).toLocaleString()}
+                              {prGrant && (
+                                <div style={{ marginTop: '4px', color: wizardForm.prior_scholarship_status === 'Approved' ? '#166534' : '#92400e' }}>
+                                  <strong>Carried-Over Grant ({wizardForm.prior_scholarship_name || 'Previous School'}):</strong>{' '}
+                                  {wizardForm.prior_scholarship_discount_type === 'percentage'
+                                    ? `${prGrant.effectiveValue}% of prorated tuition`
+                                    : `₱${prGrant.effectiveValue.toLocaleString()}${prGrant.wasProrated ? ` (${remainingMonths}/10 mos prorated)` : ''}`}
+                                  {' — '}
+                                  {wizardForm.prior_scholarship_status === 'Approved'
+                                    ? 'Verified & Approved (Auto-applied to assessment)'
+                                    : 'Pending Verification (Apply in Scholarships after document check)'}
+                                </div>
+                              )}
                             </div>
                           );
                         })()}
@@ -1907,6 +2249,13 @@ export default function EnrollmentPage() {
                         <div style={{ gridColumn: '1 / -1' }}>
                           <strong>Previous School:</strong> {wizardForm.previous_school || '—'}{' '}
                           {wizardForm.last_grade_completed ? `(Completed: ${wizardForm.last_grade_completed})` : ''} • Months Elapsed: {wizardForm.months_elapsed || 0}
+                          {wizardForm.has_prior_scholarship && wizardForm.prior_scholarship_name && (
+                            <div style={{ color: wizardForm.prior_scholarship_status === 'Approved' ? '#166534' : '#92400e', marginTop: '2px' }}>
+                              <strong>Carried-Over Grant:</strong> {wizardForm.prior_scholarship_name}
+                              {wizardForm.prior_scholarship_ref ? ` (Ref: ${wizardForm.prior_scholarship_ref})` : ''} &mdash;{' '}
+                              {wizardForm.prior_scholarship_status === 'Approved' ? 'Verified & Applied' : 'Pending Verification in Scholarships'}
+                            </div>
+                          )}
                         </div>
                       )}
                       {wizardForm.completion_confirmed && (
@@ -1961,6 +2310,21 @@ export default function EnrollmentPage() {
                         if (wizardForm.enrollment_type === 'Transferee' && !wizardForm.previous_school?.trim()) {
                           setWizardError('Please enter the Previous School Name for this Transferee.');
                           return;
+                        }
+                        if (wizardForm.enrollment_type === 'Transferee' && wizardForm.has_prior_scholarship) {
+                          if (!wizardForm.prior_scholarship_name?.trim()) {
+                            setWizardError('Please specify the Previous School Grant / Voucher Name, or uncheck the prior scholarship box.');
+                            return;
+                          }
+                          const pVal = Number(wizardForm.prior_scholarship_value);
+                          if (Number.isNaN(pVal) || pVal <= 0) {
+                            setWizardError('Please enter a valid grant amount or percentage greater than 0 for the carried-over scholarship.');
+                            return;
+                          }
+                          if (wizardForm.prior_scholarship_discount_type === 'percentage' && pVal > 100) {
+                            setWizardError('Carried-over percentage discount cannot exceed 100%.');
+                            return;
+                          }
                         }
                         if (wizardForm.mode === 'new' && wizardForm.enrollment_type !== 'Repeater' && wizardForm.student_id?.trim()) {
                           try {
