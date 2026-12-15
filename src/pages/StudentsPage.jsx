@@ -59,6 +59,14 @@ function IcoArchive() {
     </svg>
   );
 }
+function IcoGraduated() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
+      <path d="M6 12v5c3 3 9 3 12 0v-5" />
+    </svg>
+  );
+}
 function IcoAddStudent() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -301,7 +309,9 @@ export default function StudentsPage() {
           latestEnrByStu.set(e.student_record_id, e);
         }
 
-        const isArchRow = (s) => Boolean(s.is_archived) || ['archived', 'graduated'].includes((s.status ?? '').toLowerCase());
+        const isArchRow = (s) =>
+          Boolean(s.is_archived) ||
+          ['archived', 'graduated', 'inactive', 'dropped', 'transferred', 'transferred out'].includes((s.status ?? '').toLowerCase());
         let mappedStudents = (stuRes.data ?? []).map(attachSyMeta);
         if (currentSy?.id) {
           if (isHistoricalYear) {
@@ -385,17 +395,22 @@ export default function StudentsPage() {
     fetchData();
   }, [fetchData]);
 
-  /* Stats & Tabs classification (Graduated/Archived belong to Archived & Graduated, not Active) */
-  const INACTIVE_STATUSES = ['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'];
-  const isArchivedOrGraduated = (s) => Boolean(s.is_archived) || ['archived', 'graduated'].includes((s.status ?? '').toLowerCase());
-  const isActiveStudent = (s) => !s.is_archived && !INACTIVE_STATUSES.includes((s.status ?? 'Active').toLowerCase());
+  /* Stats & Tabs classification (Graduated and Archived are strictly separated from each other and from Active Students) */
+  const ARCHIVED_STATUSES = ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'];
+  const isGraduatedStudent = (s) => (s.status ?? '').toLowerCase() === 'graduated';
+  const isArchivedStudent = (s) =>
+    !isGraduatedStudent(s) &&
+    (Boolean(s.is_archived) || ARCHIVED_STATUSES.includes((s.status ?? '').toLowerCase()));
+  const isArchivedOrGraduated = (s) => isGraduatedStudent(s) || isArchivedStudent(s);
+  const isActiveStudent = (s) => !isGraduatedStudent(s) && !isArchivedStudent(s);
 
   const activeStudentsList = students.filter(isActiveStudent);
-  const totalActive   = activeStudentsList.length;
-  const maleActive    = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'male').length;
-  const femaleActive  = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'female').length;
-  const shsCount      = activeStudentsList.filter(s => Number(s.grade_level) >= 11).length;
-  const archivedCount = students.filter(isArchivedOrGraduated).length;
+  const totalActive    = activeStudentsList.length;
+  const maleActive     = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'male').length;
+  const femaleActive   = activeStudentsList.filter(s => (s.gender ?? '').toLowerCase() === 'female').length;
+  const shsCount       = activeStudentsList.filter(s => Number(s.grade_level) >= 11).length;
+  const graduatedCount = students.filter(isGraduatedStudent).length;
+  const archivedCount  = students.filter(isArchivedStudent).length;
 
   const siblingPool = isHistoricalYear ? students : activeStudentsList;
   const viewSiblingInfo = viewStudent
@@ -419,11 +434,10 @@ export default function StudentsPage() {
 
   /* Filtered students list */
   const filteredStudents = students.filter(s => {
-    const isArchived = isArchivedOrGraduated(s);
-
     // Status Tab filter
     if (statusTab === 'active' && !isActiveStudent(s)) return false;
-    if (statusTab === 'archived' && !isArchived) return false;
+    if (statusTab === 'graduated' && !isGraduatedStudent(s)) return false;
+    if (statusTab === 'archived' && !isArchivedStudent(s)) return false;
 
     // School Year filter (especially helpful when locating graduated / archived students by S.Y.)
     if (syFilter) {
@@ -477,7 +491,11 @@ export default function StudentsPage() {
       alert(`Switch back to the Active School Year before editing ${student.first_name} ${student.last_name}.`);
       return;
     }
-    if (Boolean(student.is_archived) || (student.status ?? '').toLowerCase() === 'archived') {
+    if (isGraduatedStudent(student)) {
+      alert(`Graduated student records are permanent alumni records and cannot be edited.`);
+      return;
+    }
+    if (isArchivedStudent(student)) {
       alert(`Archived student records are locked and cannot be edited. Restore ${student.first_name} ${student.last_name} first if updates are needed.`);
       return;
     }
@@ -1135,7 +1153,7 @@ export default function StudentsPage() {
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: '12px' }}>
             {/* Status View Switcher Tabs */}
-            <div style={{ display: 'flex', gap: '6px' }}>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 className={`btn btn-sm ${statusTab === 'active' ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => setStatusTab('active')}
@@ -1143,10 +1161,16 @@ export default function StudentsPage() {
                 Active Students ({totalActive})
               </button>
               <button
+                className={`btn btn-sm ${statusTab === 'graduated' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setStatusTab('graduated')}
+              >
+                <IcoGraduated /> Graduated ({graduatedCount})
+              </button>
+              <button
                 className={`btn btn-sm ${statusTab === 'archived' ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => setStatusTab('archived')}
               >
-                <IcoArchive /> Archived &amp; Graduated ({archivedCount})
+                <IcoArchive /> Archived ({archivedCount})
               </button>
               <button
                 className={`btn btn-sm ${statusTab === 'all' ? 'btn-primary' : 'btn-secondary'}`}
@@ -1329,7 +1353,8 @@ export default function StudentsPage() {
                   filteredStudents.map(s => {
                     const strand = strands.find(st => st.id === s.current_strand_id);
                     const sch = scholarships.find(sc => sc.id === s.scholarship_id);
-                    const isArch = s.is_archived === true || (s.status ?? '').toLowerCase() === 'archived';
+                    const isGrad = isGraduatedStudent(s);
+                    const isArch = isArchivedStudent(s);
 
                     return (
                       <tr key={s.student_record_id} style={{ opacity: isArch ? 0.75 : 1 }}>
@@ -1450,12 +1475,13 @@ export default function StudentsPage() {
                             <button className="btn btn-secondary btn-sm" onClick={() => setViewStudent(s)} title="View Profile">
                               <IcoView />
                             </button>
-                            {!isHistoricalYear && !isArch && (
+                            {!isHistoricalYear && !isArch && !isGrad && (
                               <button className="btn btn-secondary btn-sm" onClick={() => openEdit(s)} title="Edit Record">
                                 <IcoEdit />
                               </button>
                             )}
                             {!isArch &&
+                              !isGrad &&
                               !isHistoricalYear &&
                               !['graduated', 'transferred', 'transferred out', 'dropped', 'inactive'].includes((s.status || 'Active').toLowerCase()) &&
                               Number(s.grade_level) < 12 && (
@@ -1481,7 +1507,7 @@ export default function StudentsPage() {
                             >
                               <IcoKey />
                             </button>
-                            {!isHistoricalYear && (isArch ? (
+                            {!isHistoricalYear && !isGrad && (isArch ? (
                               <button className="btn btn-secondary btn-sm" onClick={() => openArchiveModal(s, false)} title="Restore Student">
                                 <IcoRestore />
                               </button>
@@ -1490,7 +1516,7 @@ export default function StudentsPage() {
                                 <IcoArchive />
                               </button>
                             ))}
-                            {!isHistoricalYear && statusTab !== 'archived' && !isArchivedOrGraduated(s) && (
+                            {!isHistoricalYear && statusTab !== 'graduated' && statusTab !== 'archived' && !isArchivedOrGraduated(s) && (
                               <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(s)} title="Delete Record">
                                 <IcoTrash />
                               </button>
