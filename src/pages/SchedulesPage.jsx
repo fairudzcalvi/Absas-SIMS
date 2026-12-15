@@ -1269,7 +1269,7 @@ export default function SchedulesPage() {
       {/* ── Add / Edit Modal ── */}
       {modalOpen && (
         <div className="modal active" onClick={e => { if (e.target === e.currentTarget) setModalOpen(false); }}>
-          <div className="modal-content" style={{ maxWidth: '580px' }}>
+          <div className="modal-content modal-compact">
             <div className="modal-header">
               <h3 className="modal-title">
                 <IcoCalendar size={18} /> {editItem ? 'Edit Class Schedule' : 'Add Class Schedule'}
@@ -1461,13 +1461,13 @@ export default function SchedulesPage() {
 
                   {/* Multi-Day Selector */}
                   <div className="form-group" style={{ gridColumn: '1 / -1' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px', flexWrap: 'wrap', gap: '6px' }}>
                       <label style={{ margin: 0 }}>Days of Week (Multi-Day Allowed) *</label>
-                      <div style={{ display: 'flex', gap: '6px' }}>
+                      <div style={{ display: 'flex', gap: '5px' }}>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          style={{ fontSize: '11px', padding: '2px 8px' }}
+                          style={{ fontSize: '10.5px', padding: '2px 7px' }}
                           onClick={() => setForm(f => ({ ...f, day_of_week: 'Monday, Wednesday, Friday' }))}
                         >
                           M-W-F
@@ -1475,7 +1475,7 @@ export default function SchedulesPage() {
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          style={{ fontSize: '11px', padding: '2px 8px' }}
+                          style={{ fontSize: '10.5px', padding: '2px 7px' }}
                           onClick={() => setForm(f => ({ ...f, day_of_week: 'Tuesday, Thursday' }))}
                         >
                           T-Th
@@ -1483,14 +1483,14 @@ export default function SchedulesPage() {
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          style={{ fontSize: '11px', padding: '2px 8px' }}
+                          style={{ fontSize: '10.5px', padding: '2px 7px' }}
                           onClick={() => setForm(f => ({ ...f, day_of_week: DAYS.join(', ') }))}
                         >
                           Daily (M-F)
                         </button>
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                       {DAYS.map(d => {
                         const selected = parseScheduleDays(form.day_of_week);
                         const checked = selected.includes(d);
@@ -1500,13 +1500,13 @@ export default function SchedulesPage() {
                             style={{
                               display: 'inline-flex',
                               alignItems: 'center',
-                              gap: '6px',
-                              padding: '6px 10px',
+                              gap: '5px',
+                              padding: '4px 8px',
                               borderRadius: '6px',
-                              border: checked ? '1px solid #8B0000' : '1px solid #ddd',
+                              border: checked ? '1.5px solid #8B0000' : '1px solid #ddd',
                               background: checked ? '#fff5f5' : '#f8f9fa',
                               color: checked ? '#8B0000' : '#444',
-                              fontSize: '12px',
+                              fontSize: '11.5px',
                               fontWeight: checked ? '600' : '500',
                               cursor: 'pointer',
                               margin: 0,
@@ -1515,6 +1515,7 @@ export default function SchedulesPage() {
                             <input
                               type="checkbox"
                               checked={checked}
+                              style={{ width: 'auto', margin: 0, padding: 0 }}
                               onChange={e => {
                                 const next = e.target.checked
                                   ? [...selected, d]
