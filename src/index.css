@@ -602,13 +602,14 @@ button {
 
 /* Compact 100%-zoom desktop proportions for dense modals (e.g. Add Class Schedule) */
 .modal-content.modal-compact {
-  max-width: 560px;
+  width: 92%;
+  max-width: 720px;
   max-height: 94vh;
   border-radius: 12px;
 }
 
 .modal-content.modal-compact .modal-header {
-  padding: 12px 20px;
+  padding: 12px 24px;
 }
 
 .modal-content.modal-compact .modal-title {
@@ -621,11 +622,11 @@ button {
 }
 
 .modal-content.modal-compact .modal-body {
-  padding: 14px 20px;
+  padding: 14px 24px;
 }
 
 .modal-content.modal-compact .modal-footer {
-  padding: 10px 20px;
+  padding: 10px 24px;
 }
 
 .modal-content.modal-compact .modal-footer .btn {
@@ -635,7 +636,7 @@ button {
 
 .modal-content.modal-compact .form-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 14px;
+  gap: 10px 18px;
 }
 
 .modal-content.modal-compact .form-group {
