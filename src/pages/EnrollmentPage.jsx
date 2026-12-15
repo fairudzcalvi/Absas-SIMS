@@ -18,6 +18,10 @@ import {
   syncStudentAssistanceToFinance,
   inferGrantCategory,
 } from '../utils/assistanceRegistry';
+import {
+  buildStudentReturnMetaMap,
+  filterReturningLookup,
+} from '../utils/returningStudents';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
 function IcoEnrollment() {
@@ -150,17 +154,19 @@ const INITIAL_WIZARD_FORM = {
 
 /* ── Main Enrollment Page ───────────────────────────────── */
 export default function EnrollmentPage() {
-  const { supabase, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
+  const { supabase, schoolYears, selectedSchoolYear, activeSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const activeSyYear = getSchoolYearStartYear(activeSchoolYear || currentSy);
 
-  const [enrollments, setEnrollments]   = useState([]);
-  const [students, setStudents]         = useState([]);
-  const [sections, setSections]         = useState([]);
-  const [strands, setStrands]           = useState([]);
-  const [scholarships, setScholarships] = useState([]);
-  const [feeMatrix, setFeeMatrix]       = useState(null);
+  const [enrollments, setEnrollments]       = useState([]);
+  const [allEnrollments, setAllEnrollments] = useState([]);
+  const [students, setStudents]             = useState([]);
+  const [sections, setSections]             = useState([]);
+  const [strands, setStrands]               = useState([]);
+  const [scholarships, setScholarships]     = useState([]);
+  const [feeMatrix, setFeeMatrix]           = useState(null);
   const [priorGradesInfo, setPriorGradesInfo] = useState(null);
+  const [includeOlderReturnees, setIncludeOlderReturnees] = useState(false);
   const [loading, setLoading]           = useState(true);
   const [dbNotice, setDbNotice]         = useState('');
 
@@ -196,7 +202,7 @@ export default function EnrollmentPage() {
       if (stuErr) throw stuErr;
       setStudents(stuData ?? []);
 
-      // 2. Fetch Enrollments
+      // 2. Fetch Enrollments (selected S.Y. for table/stats + all S.Y. history for Continuing vs Returnee check)
       let query = supabase
         .from('enrollments')
         .select('*')
@@ -206,13 +212,20 @@ export default function EnrollmentPage() {
         query = query.eq('school_year_id', currentSy.id);
       }
 
-      const { data: enrData, error: enrErr } = await query;
+      const [{ data: enrData, error: enrErr }, { data: allEnrData }] = await Promise.all([
+        query,
+        supabase
+          .from('enrollments')
+          .select('id, student_record_id, school_year_id, grade_level, enrollment_type, enrollment_status, created_at')
+          .order('created_at', { ascending: false }),
+      ]);
       if (enrErr) {
         setDbNotice(enrErr.message);
         setEnrollments([]);
       } else {
         setEnrollments(enrData ?? []);
       }
+      setAllEnrollments(allEnrData ?? (enrData ?? []));
 
       // 3. Fetch Sections (all statuses for historical lookup; UI dropdown filters Active)
       let secQuery = supabase
@@ -362,6 +375,7 @@ export default function EnrollmentPage() {
     }
     setPriorGradesInfo(null);
     setSiblingOptOut(false);
+    setIncludeOlderReturnees(false);
     setWizardStep(mode === 'continuing' || mode === 'repeater' ? 1 : 2);
     setWizardError('');
     setWizardOpen(true);
@@ -369,54 +383,40 @@ export default function EnrollmentPage() {
 
   const [searchParams, setSearchParams] = useSearchParams();
 
-  useEffect(() => {
-    const isNew = searchParams.get('new');
-    const isContinuing = searchParams.get('continuing');
-    const studentParam = searchParams.get('student');
-    if (isNew === 'true') {
-      if (loading) return;
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
-      openIntakeWizard('new');
-      setSearchParams({}, { replace: true });
-    } else if (isContinuing === 'true') {
-      if (studentParam) {
-        if (loading) return;
-        const match = students.find(s => String(s.student_record_id) === String(studentParam));
-        openIntakeWizard('continuing');
-        if (match) {
-          const existingEnr = enrollments.find(
-            e => e.student_record_id === match.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
-          );
-          const isGrad = (match.status || '').toLowerCase() === 'graduated';
-          if (!existingEnr && !isGrad) {
-            handleSelectExistingStudent(match, Number(match.grade_level) >= 12);
-          }
-        }
-        setSearchParams({}, { replace: true });
-      } else {
-        openIntakeWizard('continuing');
-        setSearchParams({}, { replace: true });
-      }
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- run only when the query string or loaded directory settles
-  }, [searchParams, loading]);
+  const { prevSy, metaMap: studentReturnMetaMap } = buildStudentReturnMetaMap({
+    students,
+    allEnrollments,
+    schoolYears: schoolYears || [],
+    currentSy: activeSchoolYear || currentSy,
+  });
 
-  /* Handle Continuing / Repeater Student Selection */
+  /* Handle Continuing / Repeater / Returnee Student Selection */
   async function handleSelectExistingStudent(student, asRepeater = null) {
     const currentGrade = Number(student.grade_level || 1);
     const repeaterMode = asRepeater !== null ? asRepeater : wizardForm.is_repeater || wizardForm.enrollment_type === 'Repeater';
     const isGraduated = (student.status || '').toLowerCase() === 'graduated';
+    const retMeta = studentReturnMetaMap.get(student.student_record_id);
+    const isDirectFromPrevSy = !prevSy || Boolean(retMeta?.isFromPrevSy);
 
     if (isGraduated) {
       setWizardError(`${student.first_name} ${student.last_name} is already marked Graduated and cannot be re-enrolled in basic education.`);
       return;
     }
-    if (!repeaterMode && currentGrade >= 12) {
+    if (!repeaterMode && currentGrade >= 12 && !retMeta?.wasDroppedOrTransferred) {
       setWizardError(`${student.first_name} ${student.last_name} is already at Grade 12 and cannot be promoted further. Use "Retain (Repeater)" if repeating Grade 12.`);
       return;
     }
 
-    const nextGrade = repeaterMode ? currentGrade : currentGrade + 1;
+    const nextGrade = repeaterMode
+      ? currentGrade
+      : (!isDirectFromPrevSy && retMeta?.wasDroppedOrTransferred)
+        ? currentGrade
+        : Math.min(12, currentGrade + 1);
+    const autoCategory = repeaterMode
+      ? 'Repeater'
+      : isDirectFromPrevSy
+        ? 'Continuing'
+        : 'Returnee';
 
     setWizardForm(f => ({
       ...f,
@@ -443,7 +443,8 @@ export default function EnrollmentPage() {
       strand_id:                nextGrade >= 11 ? (currentGrade === 10 && !repeaterMode ? '' : (student.current_strand_id || '')) : '',
       scholarship_id:           student.scholarship_id    || '',
       secondary_scholarship_id: student.secondary_scholarship_id || '',
-      enrollment_type:          repeaterMode ? 'Repeater' : 'Continuing',
+      enrollment_type:          autoCategory,
+      last_enrolled_sy_label:   retMeta?.lastSyLabel || '',
       is_repeater:              repeaterMode,
       completion_confirmed:     false,
       previous_school:                 student.previous_school || '',
@@ -493,6 +494,38 @@ export default function EnrollmentPage() {
       setPriorGradesInfo({ loading: false, count: 0, avg: null, passedCount: 0, failedCount: 0 });
     }
   }
+
+  useEffect(() => {
+    const isNew = searchParams.get('new');
+    const isContinuing = searchParams.get('continuing');
+    const studentParam = searchParams.get('student');
+    if (isNew === 'true') {
+      if (loading) return;
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- guarded; runs only when deps change
+      openIntakeWizard('new');
+      setSearchParams({}, { replace: true });
+    } else if (isContinuing === 'true') {
+      if (studentParam) {
+        if (loading) return;
+        const match = students.find(s => String(s.student_record_id) === String(studentParam));
+        openIntakeWizard('continuing');
+        if (match) {
+          const existingEnr = enrollments.find(
+            e => e.student_record_id === match.student_record_id && !['Dropped', 'Transferred Out'].includes(e.enrollment_status)
+          );
+          const isGrad = (match.status || '').toLowerCase() === 'graduated';
+          if (!existingEnr && !isGrad) {
+            handleSelectExistingStudent(match, Number(match.grade_level) >= 12);
+          }
+        }
+        setSearchParams({}, { replace: true });
+      } else {
+        openIntakeWizard('continuing');
+        setSearchParams({}, { replace: true });
+      }
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- run only when the query string or loaded directory settles
+  }, [searchParams, loading]);
 
   /* Submit Intake Wizard */
   async function handleSubmitIntake() {
@@ -1060,19 +1093,18 @@ export default function EnrollmentPage() {
   })();
 
   const lookupQuery = (wizardForm.existing_student_search || '').trim().toLowerCase();
-  const eligibleReturningStudents = students.filter(s => {
-    const st = String(s.status || '').toLowerCase();
-    return !enrolledInSySet.has(s.student_record_id) &&
-      !['graduated', 'dropped', 'transferred', 'transferred out'].includes(st);
+  const {
+    results: studentLookupResults,
+    totalEligibleCount,
+    hiddenOlderCount,
+  } = filterReturningLookup({
+    students,
+    enrolledInSySet,
+    metaMap: studentReturnMetaMap,
+    prevSy,
+    includeOlderReturnees,
+    lookupQuery,
   });
-  const studentLookupResults = lookupQuery
-    ? students.filter(s => {
-        const fullName = `${s.first_name || ''} ${s.last_name || ''}`.toLowerCase();
-        const stuId = (s.student_id || '').toLowerCase();
-        const lrn = (s.lrn_id || '').toLowerCase();
-        return fullName.includes(lookupQuery) || stuId.includes(lookupQuery) || lrn.includes(lookupQuery);
-      }).slice(0, 20)
-    : eligibleReturningStudents.slice(0, 50);
 
   return (
     <>
@@ -1476,12 +1508,14 @@ export default function EnrollmentPage() {
                 </div>
               )}
 
-              {/* ── STEP 1: Lookup for Continuing Student ── */}
+              {/* ── STEP 1: Lookup for Continuing / Returnee Student ── */}
               {wizardStep === 1 && (
                 <div>
-                  <h4 style={{ margin: '0 0 12px 0', color: '#8B0000' }}>Search &amp; Select Existing Student</h4>
-                  <p style={{ fontSize: '13px', color: '#555', marginBottom: '14px' }}>
-                    Select an eligible returning student below or search by student name, DepEd LRN, or Student ID to retrieve their permanent profile:
+                  <h4 style={{ margin: '0 0 8px 0', color: '#8B0000' }}>Search &amp; Select Existing Student</h4>
+                  <p style={{ fontSize: '13px', color: '#555', marginBottom: '12px' }}>
+                    {prevSy
+                      ? `Defaulting to continuing students from last School Year (S.Y. ${prevSy.year_label}). Turn on the Returnees toggle below to locate older-year returnees or previously dropped/transferred students while preserving their original Student ID.`
+                      : 'Select an eligible returning student below or search by student name, DepEd LRN, or Student ID to retrieve their permanent profile:'}
                   </p>
                   <div className="form-group" style={{ marginBottom: '8px' }}>
                     <input
@@ -1492,12 +1526,45 @@ export default function EnrollmentPage() {
                     />
                   </div>
 
+                  {prevSy && (
+                    <div style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                      padding: '8px 12px',
+                      background: includeOlderReturnees ? '#fffbeb' : '#f8fafc',
+                      border: `1px solid ${includeOlderReturnees ? '#fde68a' : '#e2e8f0'}`,
+                      borderRadius: '8px',
+                      marginBottom: '10px',
+                      fontSize: '12px',
+                    }}>
+                      <span style={{ color: includeOlderReturnees ? '#92400e' : '#334155', fontWeight: '600' }}>
+                        {includeOlderReturnees
+                          ? 'Scope: All Past School Years & Returnees (older-gap students auto-set to Returnee)'
+                          : `Scope: Last School Year Only (S.Y. ${prevSy.year_label})`}
+                      </span>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontWeight: '600', color: '#8B0000', margin: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={includeOlderReturnees}
+                          onChange={e => setIncludeOlderReturnees(e.target.checked)}
+                          style={{ width: 'auto' }}
+                        />
+                        <span>Include Older Years / Returnees</span>
+                      </label>
+                    </div>
+                  )}
+
                   <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '6px' }}>
                     {lookupQuery
                       ? `Showing ${studentLookupResults.length} matching student record(s)`
-                      : eligibleReturningStudents.length > 0
-                        ? `Eligible returning students not yet enrolled (${eligibleReturningStudents.length} total)`
-                        : `All eligible students are already enrolled in S.Y. ${activeSchoolYear?.year_label || 'current'}. Search above to view any record.`}
+                      : totalEligibleCount > 0
+                        ? `Eligible returning students (${totalEligibleCount} shown${prevSy && !includeOlderReturnees ? ` from S.Y. ${prevSy.year_label}` : ''})`
+                        : prevSy && !includeOlderReturnees
+                          ? `No un-enrolled continuing students left from S.Y. ${prevSy.year_label}.${hiddenOlderCount > 0 ? ' Enable "Include Older Years / Returnees" above to check earlier years.' : ''}`
+                          : `All eligible students are already enrolled in S.Y. ${activeSchoolYear?.year_label || 'current'}. Search above to view any record.`}
                   </div>
 
                   {studentLookupResults.length > 0 ? (
@@ -1508,7 +1575,10 @@ export default function EnrollmentPage() {
                         );
                         const isGrad = (s.status || '').toLowerCase() === 'graduated';
                         const isArch = Boolean(s.is_archived) || (s.status || '').toLowerCase() === 'archived';
+                        const retMeta = studentReturnMetaMap.get(s.student_record_id);
+                        const isDirectFromPrevSy = !prevSy || Boolean(retMeta?.isFromPrevSy);
                         const canPromote = !existingEnr && !isGrad && Number(s.grade_level) < 12;
+                        const canSelectReturnee = !isDirectFromPrevSy && !existingEnr && !isGrad && (canPromote || Boolean(retMeta?.wasDroppedOrTransferred));
                         const canRepeat = !existingEnr && !isGrad;
 
                         return (
@@ -1540,6 +1610,11 @@ export default function EnrollmentPage() {
                                     Graduated
                                   </span>
                                 )}
+                                {!isGrad && !existingEnr && prevSy && !isDirectFromPrevSy && (
+                                  <span style={{ marginLeft: '8px', background: '#e0f2fe', color: '#0369a1', fontSize: '11px', padding: '1px 6px', borderRadius: '4px' }}>
+                                    Returnee ({retMeta?.wasDroppedOrTransferred ? s.status : 'Gap Year'})
+                                  </span>
+                                )}
                                 {isArch && !isGrad && (
                                   <span style={{ marginLeft: '8px', background: '#fef3c7', color: '#92400e', fontSize: '11px', padding: '1px 6px', borderRadius: '4px' }}>
                                     Archived (Will Reactivate)
@@ -1548,17 +1623,19 @@ export default function EnrollmentPage() {
                               </div>
                               <div style={{ fontSize: '12px', color: '#666' }}>
                                 ID: {s.student_id} | LRN: {s.lrn_id || 'N/A'} | Prior/Current: Grade {s.grade_level}
+                                {retMeta?.lastSyLabel ? ` | Last S.Y.: ${retMeta.lastSyLabel}` : ''}
                               </div>
                             </div>
                             <div style={{ display: 'flex', gap: '6px' }}>
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
-                                disabled={!canPromote}
-                                title={Number(s.grade_level) >= 12 ? 'Grade 12 students cannot advance higher; use Repeater if repeating' : ''}
+                                style={!isDirectFromPrevSy ? { background: '#0369a1', borderColor: '#0369a1' } : undefined}
+                                disabled={isDirectFromPrevSy ? !canPromote : !canSelectReturnee}
+                                title={Number(s.grade_level) >= 12 && !retMeta?.wasDroppedOrTransferred ? 'Grade 12 students cannot advance higher; use Repeater if repeating' : ''}
                                 onClick={() => handleSelectExistingStudent(s, false)}
                               >
-                                Promote (Continuing) &rarr;
+                                {isDirectFromPrevSy ? 'Promote (Continuing)' : 'Re-Enroll as Returnee'} &rarr;
                               </button>
                               <button
                                 type="button"
@@ -1576,9 +1653,27 @@ export default function EnrollmentPage() {
                     </div>
                   ) : lookupQuery ? (
                     <div style={{ padding: '16px', textAlign: 'center', color: '#64748b', fontSize: '13px', background: '#f8fafc', borderRadius: '8px', border: '1px dashed #cbd5e1' }}>
-                      No student records found matching &ldquo;{wizardForm.existing_student_search}&rdquo;.
+                      No matching students in {prevSy && !includeOlderReturnees ? `S.Y. ${prevSy.year_label}` : 'past records'} for &ldquo;{wizardForm.existing_student_search}&rdquo;.
                     </div>
                   ) : null}
+
+                  {!includeOlderReturnees && hiddenOlderCount > 0 && (
+                    <div style={{ marginTop: '10px', padding: '8px 12px', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12px', color: '#92400e' }}>
+                      <span>
+                        {lookupQuery
+                          ? `Found ${hiddenOlderCount} matching student(s) from older School Years or previous Transfer/Drop records.`
+                          : `${hiddenOlderCount} older-year / previously transferred student(s) excluded from last-year Continuing list.`}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '11px', padding: '3px 10px' }}
+                        onClick={() => setIncludeOlderReturnees(true)}
+                      >
+                        Include Older Years / Returnees
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1922,6 +2017,13 @@ export default function EnrollmentPage() {
                   {wizardForm.enrollment_type === 'Repeater' && (
                     <div style={{ marginTop: '14px', padding: '12px 14px', background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: '8px', fontSize: '12px', color: '#5b21b6' }}>
                       <strong>Repeater Status:</strong> Retaining existing Student ID ({wizardForm.student_id || 'On File'}) for Grade {wizardForm.grade_level || wizardForm.prior_grade_level}. No duplicate enrollee profile will be created.
+                    </div>
+                  )}
+
+                  {wizardForm.enrollment_type === 'Returnee' && wizardForm.mode === 'continuing' && (
+                    <div style={{ marginTop: '14px', padding: '12px 14px', background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '8px', fontSize: '12px', color: '#1e40af' }}>
+                      <strong>Returnee Status:</strong> Retaining permanent Student ID ({wizardForm.student_id || 'On File'})
+                      {wizardForm.last_enrolled_sy_label ? ` (Last Attended: S.Y. ${wizardForm.last_enrolled_sy_label})` : ''}. Category auto-selected as <strong>Returnee</strong> instead of Continuing; verify enrolling Grade Level in Step 3.
                     </div>
                   )}
                 </div>

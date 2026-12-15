@@ -13,6 +13,11 @@ import {
   formatFeeScopeLabel,
   getStudentFeeChargesForSy,
 } from '../utils/schoolFeesRegistry.js';
+import {
+  findPreviousSchoolYear,
+  buildStudentReturnMetaMap,
+  filterReturningLookup,
+} from '../utils/returningStudents.js';
 import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
 import { getSchoolYearStartYear } from '../utils/formatters.js';
 import { formatStudentId } from '../utils/studentId.js';
@@ -392,6 +397,7 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'),
     path.join(rootDir, 'src', 'utils', 'financeRules.js'),
     path.join(rootDir, 'src', 'utils', 'schoolFeesRegistry.js'),
+    path.join(rootDir, 'src', 'utils', 'returningStudents.js'),
     path.join(rootDir, 'src', 'utils', 'subjectSyRegistry.js'),
     path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
@@ -679,6 +685,68 @@ test('Finance Other School Fees supports All/Grade/Section/Student scoping and F
 
   const finCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'), 'utf8');
   assert.ok(finCode.includes('feeScopeFilter') && finCode.includes('handleConfirmReverseFee'));
+});
+
+test('Re-Enroll Continuing defaults dynamically to previous S.Y. while supporting older Returnees', () => {
+  const syList = [
+    { id: 'sy25', year_label: '2025-2026', start_date: '2025-06-01', is_active: false },
+    { id: 'sy26', year_label: '2026-2027', start_date: '2026-06-01', is_active: false },
+    { id: 'sy27', year_label: '2027-2028', start_date: '2027-06-01', is_active: true },
+  ];
+  const prev = findPreviousSchoolYear(syList, syList[2]);
+  assert.equal(prev?.id, 'sy26', 'Active 2027-2028 must detect 2026-2027 as previous S.Y.');
+
+  const stuRows = [
+    { student_record_id: 1, student_id: 'STU-2026-0001', first_name: 'Ana', last_name: 'LastYr', status: 'Archived' },
+    { student_record_id: 2, student_id: 'STU-2025-0002', first_name: 'Ben', last_name: 'GapYr', status: 'Archived' },
+    { student_record_id: 3, student_id: 'STU-2026-0003', first_name: 'Cara', last_name: 'Dropped', status: 'Transferred Out' },
+    { student_record_id: 4, student_id: 'STU-2026-0004', first_name: 'Dan', last_name: 'Grad', status: 'Graduated' },
+  ];
+  const enrRows = [
+    { student_record_id: 1, school_year_id: 'sy26', enrollment_status: 'Enrolled', created_at: '2026-06-05' },
+    { student_record_id: 2, school_year_id: 'sy25', enrollment_status: 'Enrolled', created_at: '2025-06-05' },
+    { student_record_id: 3, school_year_id: 'sy26', enrollment_status: 'Transferred Out', created_at: '2026-06-05' },
+    { student_record_id: 4, school_year_id: 'sy26', enrollment_status: 'Graduated', created_at: '2026-06-05' },
+  ];
+
+  const { prevSy, metaMap } = buildStudentReturnMetaMap({
+    students: stuRows,
+    allEnrollments: enrRows,
+    schoolYears: syList,
+    currentSy: syList[2],
+  });
+
+  assert.equal(metaMap.get(1).isFromPrevSy, true);
+  assert.equal(metaMap.get(2).isFromPrevSy, false);
+  assert.equal(metaMap.get(2).lastSyLabel, '2025-2026');
+  assert.equal(metaMap.get(3).isFromPrevSy, false);
+  assert.equal(metaMap.get(3).wasDroppedOrTransferred, true);
+
+  const defaultOnly = filterReturningLookup({
+    students: stuRows,
+    enrolledInSySet: new Set(),
+    metaMap,
+    prevSy,
+    includeOlderReturnees: false,
+    lookupQuery: '',
+  });
+  assert.equal(defaultOnly.results.length, 1);
+  assert.equal(defaultOnly.results[0].student_record_id, 1);
+  assert.equal(defaultOnly.hiddenOlderCount, 2);
+
+  const withReturnees = filterReturningLookup({
+    students: stuRows,
+    enrolledInSySet: new Set(),
+    metaMap,
+    prevSy,
+    includeOlderReturnees: true,
+    lookupQuery: '',
+  });
+  assert.equal(withReturnees.results.length, 3);
+  assert.equal(withReturnees.results.some(r => r.student_record_id === 4), false, 'Graduated must remain excluded');
+
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(enrCode.includes('includeOlderReturnees') && enrCode.includes('Include Older Years / Returnees'));
 });
 
 console.log('----------------------------------------------------');
