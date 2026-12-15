@@ -5,7 +5,13 @@ import CreateLoginModal from '../components/CreateLoginModal';
 import { normalizeEmail } from '../utils/email';
 import { getNextFacultyId, findFacultyByFacultyId, isFacultyIdViolation, duplicateFacultyIdMessage } from '../utils/facultyId';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
-import { fetchSubjectRegistry, filterSubjectsForSy } from '../utils/subjectSyRegistry';
+import {
+  fetchSubjectRegistry,
+  filterSubjectsForSy,
+  formatFacultySubjectLabel,
+  isFacultySubjectEntrySelected,
+  sortSubjectsByNameAndGrade,
+} from '../utils/subjectSyRegistry';
 import { getSchoolYearStartYear } from '../utils/formatters';
 
 function IcoKey() {
@@ -215,6 +221,7 @@ export default function FacultyPage() {
   const [editItem, setEditItem]           = useState(null);
   const [form, setForm]                   = useState(EMPTY_FORM);
   const [customSubjectInput, setCustomSubjectInput] = useState('');
+  const [customSubjectGrade, setCustomSubjectGrade] = useState('');
   const [showCustomInput, setShowCustomInput]       = useState(false);
   const [saving, setSaving]               = useState(false);
   const [formError, setFormError]         = useState('');
@@ -288,7 +295,9 @@ export default function FacultyPage() {
         .order('subject_name', { ascending: true });
       if (subErr) console.error('Error loading subjects:', subErr);
       const subReg = await fetchSubjectRegistry(supabase, subData ?? []);
-      setAvailableSubjects(filterSubjectsForSy(subData ?? [], subReg, currentSy));
+      setAvailableSubjects(
+        sortSubjectsByNameAndGrade(filterSubjectsForSy(subData ?? [], subReg, currentSy))
+      );
 
     } catch (err) {
       setDbNotice(err.message);
@@ -359,6 +368,9 @@ export default function FacultyPage() {
     setEditItem(null);
     setForm(EMPTY_FORM);
     setFacultyIdAuto(true);
+    setCustomSubjectInput('');
+    setCustomSubjectGrade('');
+    setShowCustomInput(false);
     setFormError('');
     setModalOpen(true);
     getNextFacultyId(supabase, activeSyYear)
@@ -401,6 +413,9 @@ export default function FacultyPage() {
       hire_date:           item.hire_date           ?? '',
       is_archived:         item.is_archived         ?? false,
     });
+    setCustomSubjectInput('');
+    setCustomSubjectGrade('');
+    setShowCustomInput(false);
     setFormError('');
     setModalOpen(true);
   }
@@ -411,11 +426,12 @@ export default function FacultyPage() {
     return form.subjects_taught.split(',').map(s => s.trim()).filter(Boolean);
   }
 
-  function handleAddSubject(subjectName) {
-    if (!subjectName) return;
+  function handleAddSubject(subjectLabel) {
+    const clean = String(subjectLabel ?? '').trim();
+    if (!clean) return;
     const current = getSubjectList();
-    if (!current.includes(subjectName)) {
-      const updated = [...current, subjectName];
+    if (!current.some(s => s.toLowerCase() === clean.toLowerCase())) {
+      const updated = [...current, clean];
       setForm(f => ({ ...f, subjects_taught: updated.join(', ') }));
     }
   }
@@ -424,6 +440,14 @@ export default function FacultyPage() {
     const current = getSubjectList();
     const updated = current.filter(s => s !== subjectName);
     setForm(f => ({ ...f, subjects_taught: updated.join(', ') }));
+  }
+
+  function submitCustomSubject() {
+    if (!customSubjectInput.trim()) return;
+    handleAddSubject(formatFacultySubjectLabel(customSubjectInput.trim(), customSubjectGrade));
+    setCustomSubjectInput('');
+    setCustomSubjectGrade('');
+    setShowCustomInput(false);
   }
 
   /* Handle Save / Update Faculty */
@@ -1306,9 +1330,10 @@ export default function FacultyPage() {
                         >
                           <option value="">+ Choose a subject from catalog to add...</option>
                           {availableSubjects.map(sub => {
-                            const isSelected = getSubjectList().includes(sub.subject_name);
+                            const entryLabel = formatFacultySubjectLabel(sub.subject_name, sub.grade_level);
+                            const isSelected = isFacultySubjectEntrySelected(getSubjectList(), sub);
                             return (
-                              <option key={sub.subject_id} value={sub.subject_name} disabled={isSelected}>
+                              <option key={sub.subject_id} value={entryLabel} disabled={isSelected}>
                                 {isSelected ? '[Added] ' : ''}{sub.subject_name} {sub.subject_code ? `(${sub.subject_code})` : ''} {sub.grade_level ? `• Gr ${sub.grade_level}` : ''}
                               </option>
                             );
@@ -1325,32 +1350,34 @@ export default function FacultyPage() {
                             + Type Custom Subject
                           </button>
                         ) : (
-                          <div style={{ display: 'flex', gap: '6px', flex: '1', minWidth: '240px' }}>
+                          <div style={{ display: 'flex', gap: '6px', flex: '1', minWidth: '280px', flexWrap: 'wrap' }}>
                             <input
+                              style={{ flex: '1', minWidth: '140px' }}
                               placeholder="Enter subject name..."
                               value={customSubjectInput}
                               onChange={e => setCustomSubjectInput(e.target.value)}
                               onKeyDown={e => {
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
-                                  if (customSubjectInput.trim()) {
-                                    handleAddSubject(customSubjectInput.trim());
-                                    setCustomSubjectInput('');
-                                    setShowCustomInput(false);
-                                  }
+                                  submitCustomSubject();
                                 }
                               }}
                             />
+                            <select
+                              value={customSubjectGrade}
+                              onChange={e => setCustomSubjectGrade(e.target.value)}
+                              style={{ width: '120px' }}
+                              aria-label="Grade level for custom subject"
+                            >
+                              <option value="">Any Grade</option>
+                              {GRADE_LEVELS.map(g => (
+                                <option key={g.value} value={g.value}>Grade {g.value}</option>
+                              ))}
+                            </select>
                             <button
                               type="button"
                               className="btn btn-primary btn-sm"
-                              onClick={() => {
-                                if (customSubjectInput.trim()) {
-                                  handleAddSubject(customSubjectInput.trim());
-                                  setCustomSubjectInput('');
-                                  setShowCustomInput(false);
-                                }
-                              }}
+                              onClick={submitCustomSubject}
                             >
                               Add
                             </button>
@@ -1359,6 +1386,7 @@ export default function FacultyPage() {
                               className="btn btn-secondary btn-sm"
                               onClick={() => {
                                 setCustomSubjectInput('');
+                                setCustomSubjectGrade('');
                                 setShowCustomInput(false);
                               }}
                             >

@@ -153,3 +153,38 @@ export function isSubjectUsedInOtherSy(subjectId, bySy = {}, excludeSyId = '') {
     syId !== excl && Array.isArray(ids) && ids.some(id => String(id) === target)
   );
 }
+
+/**
+ * Format a subject + optional grade level for distinct faculty teaching assignment tags
+ * (e.g. "Mathematics (Gr 7)") so selecting one grade does not block other grades.
+ */
+export function formatFacultySubjectLabel(subjectName, gradeLevel = null) {
+  const cleanName = String(subjectName ?? '').trim();
+  if (!cleanName) return '';
+  if (/\(\s*Gr\s+\d+\s*\)$/i.test(cleanName)) return cleanName;
+  const gradeDigits =
+    gradeLevel != null && String(gradeLevel).trim() !== ''
+      ? String(gradeLevel).replace(/\D/g, '') || String(gradeLevel).trim()
+      : '';
+  return gradeDigits ? `${cleanName} (Gr ${gradeDigits})` : cleanName;
+}
+
+/**
+ * True only when the exact subject + grade combination is already in `selectedList`.
+ * Keeps other grades of the same subject selectable.
+ */
+export function isFacultySubjectEntrySelected(selectedList = [], sub = null) {
+  const label = formatFacultySubjectLabel(sub?.subject_name, sub?.grade_level);
+  if (!label) return false;
+  const targetLower = label.toLowerCase();
+  return (selectedList ?? []).some(entry => String(entry ?? '').trim().toLowerCase() === targetLower);
+}
+
+/** Sort subject catalog rows by subject name ascending, then grade level ascending. */
+export function sortSubjectsByNameAndGrade(subjects = []) {
+  return [...(subjects ?? [])].sort((a, b) => {
+    const nameCmp = String(a?.subject_name ?? '').localeCompare(String(b?.subject_name ?? ''));
+    if (nameCmp !== 0) return nameCmp;
+    return Number(a?.grade_level || 999) - Number(b?.grade_level || 999);
+  });
+}

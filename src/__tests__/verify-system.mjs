@@ -20,7 +20,14 @@ import {
   buildStudentReturnMetaMap,
   filterReturningLookup,
 } from '../utils/returningStudents.js';
-import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
+import {
+  filterSubjectsForSy,
+  isSubjectUsedInOtherSy,
+  parseSubjectRegistry,
+  formatFacultySubjectLabel,
+  isFacultySubjectEntrySelected,
+  sortSubjectsByNameAndGrade,
+} from '../utils/subjectSyRegistry.js';
 import { getSchoolYearStartYear } from '../utils/formatters.js';
 import { formatStudentId } from '../utils/studentId.js';
 import { formatFacultyId } from '../utils/facultyId.js';
@@ -779,6 +786,28 @@ test('Student Portal My Balance route uses shared quarterly math and read-only l
   assert.ok(sideCode.includes('/student/balance') && sideCode.includes('My Balance'));
   assert.ok(balCode.includes("from('student_finances')") && balCode.includes("from('payments')"));
   assert.ok(!/\.(insert|update|upsert|delete)\s*\(/.test(balCode), 'StudentBalancePage must be strictly read-only');
+});
+
+test('Faculty subject picker scopes selection per grade so other grades of the same subject stay unlocked', () => {
+  assert.equal(formatFacultySubjectLabel('Mathematics', 7), 'Mathematics (Gr 7)');
+  assert.equal(formatFacultySubjectLabel('Mathematics (Gr 7)', 7), 'Mathematics (Gr 7)');
+  assert.equal(formatFacultySubjectLabel('Homeroom', ''), 'Homeroom');
+
+  const gr7Math = { subject_id: 1, subject_name: 'Mathematics', grade_level: 7 };
+  const gr8Math = { subject_id: 2, subject_name: 'Mathematics', grade_level: 8 };
+  const gr9Math = { subject_id: 3, subject_name: 'Mathematics', grade_level: 9 };
+
+  const selected = ['Mathematics (Gr 7)'];
+  assert.equal(isFacultySubjectEntrySelected(selected, gr7Math), true, 'Exact Mathematics (Gr 7) must be marked added');
+  assert.equal(isFacultySubjectEntrySelected(selected, gr8Math), false, 'Mathematics (Gr 8) must remain selectable');
+  assert.equal(isFacultySubjectEntrySelected(selected, gr9Math), false, 'Mathematics (Gr 9) must remain selectable');
+  assert.equal(isFacultySubjectEntrySelected(['Mathematics'], gr7Math), false, 'Legacy plain label must not block grade-specific entry');
+
+  const sorted = sortSubjectsByNameAndGrade([gr9Math, gr7Math, { subject_id: 4, subject_name: 'English', grade_level: 8 }, gr8Math]);
+  assert.deepEqual(sorted.map(s => `${s.subject_name}:${s.grade_level}`), ['English:8', 'Mathematics:7', 'Mathematics:8', 'Mathematics:9']);
+
+  const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
+  assert.ok(facCode.includes('isFacultySubjectEntrySelected') && facCode.includes('formatFacultySubjectLabel'));
 });
 
 console.log('----------------------------------------------------');
