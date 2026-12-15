@@ -9,6 +9,7 @@ import {
   getRemainingSchoolMonths,
   calculateMonthlyInstallment,
   resolveAutoSiblingEligibility,
+  computeQuarterlyBreakdown,
 } from '../utils/financeRules';
 import {
   FEE_SCOPE_OPTIONS,
@@ -179,44 +180,7 @@ const OTHER_FEES_CATALOG = [
   { id: 'custom',  name: 'Custom / Miscellaneous Fee',          defaultAmount: '',   category: 'Miscellaneous' },
 ];
 
-/* ── Quarterly Breakdown Calculator (Q1 - Q4) ───────────── */
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-
-function computeQuarterlyBreakdown(netAssessment, amountPaid = 0) {
-  const net = Math.max(0, round2(netAssessment));
-  const paid = Math.max(0, round2(amountPaid));
-
-  const qBase = Math.floor(net / 4);
-  const qRemainder = round2(net - (qBase * 3));
-
-  const quarters = [
-    { id: 'Q1', code: '1Q', name: '1st Quarter (Enrollment / Prelims)', due: qBase,      targetDate: 'August 31' },
-    { id: 'Q2', code: '2Q', name: '2nd Quarter (Midterms)',             due: qBase,      targetDate: 'October 31' },
-    { id: 'Q3', code: '3Q', name: '3rd Quarter (Semi-Finals)',          due: qBase,      targetDate: 'January 31' },
-    { id: 'Q4', code: '4Q', name: '4th Quarter (Finals & Clearance)',   due: qRemainder, targetDate: 'March 31' },
-  ];
-
-  let remainingPaid = paid;
-  return quarters.map(q => {
-    const credited = round2(Math.min(q.due, remainingPaid));
-    remainingPaid = Math.max(0, round2(remainingPaid - credited));
-    const balance = Math.max(0, round2(q.due - credited));
-
-    let status = 'Due';
-    if (balance <= 0.005 || q.due === 0) {
-      status = 'Paid';
-    } else if (credited > 0) {
-      status = 'Partial';
-    }
-
-    return {
-      ...q,
-      credited,
-      balance,
-      status,
-    };
-  });
-}
 
 /* ── Main Finance Page ─────────────────────────────────── */
 export default function FinancePage() {

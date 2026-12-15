@@ -9,6 +9,7 @@ const NAV = [
   { label: 'My Schedules',         path: '/student/schedules',   end: false, icon: 'schedules' },
   { label: 'Attendance',           path: '/student/attendance',  end: false, icon: 'attend'    },
   { label: 'Transcript',           path: '/student/transcript',  end: false, icon: 'transcript'},
+  { label: 'My Balance',           path: '/student/balance',     end: false, icon: 'balance'   },
 ];
 
 function Icon({ name }) {
@@ -42,6 +43,12 @@ function Icon({ name }) {
       <polyline points="14 2 14 8 20 8"/>
       <line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
       <polyline points="10 9 9 9 8 9"/>
+    </svg>
+  );
+  if (name === 'balance') return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2" y="6" width="20" height="14" rx="2"/>
+      <line x1="2" y1="10" x2="22" y2="10"/>
     </svg>
   );
   return null;

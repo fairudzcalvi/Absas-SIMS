@@ -6,6 +6,8 @@ import {
   findMatchedSiblings,
   resolveAutoSiblingEligibility,
   calculateProratedGrantValue,
+  computeQuarterlyBreakdown,
+  isOtherFeePayment,
 } from '../utils/financeRules.js';
 import {
   resolveTargetFeeAccounts,
@@ -391,6 +393,7 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'pages', 'student', 'StudentSchedulesPage.jsx'),
     path.join(rootDir, 'src', 'pages', 'student', 'StudentTranscriptPage.jsx'),
     path.join(rootDir, 'src', 'pages', 'student', 'StudentAttendancePage.jsx'),
+    path.join(rootDir, 'src', 'pages', 'student', 'StudentBalancePage.jsx'),
     path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'),
     path.join(rootDir, 'src', 'pages', 'ScholarshipsPage.jsx'),
     path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'),
@@ -747,6 +750,35 @@ test('Re-Enroll Continuing defaults dynamically to previous S.Y. while supportin
 
   const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
   assert.ok(enrCode.includes('includeOlderReturnees') && enrCode.includes('Include Older Years / Returnees'));
+});
+
+test('Student Portal My Balance route uses shared quarterly math and read-only ledger queries', () => {
+  const qs = computeQuarterlyBreakdown(10000, 3000);
+  assert.equal(qs.length, 4);
+  assert.equal(qs[0].status, 'Paid');
+  assert.equal(qs[0].credited, 2500);
+  assert.equal(qs[1].status, 'Partial');
+  assert.equal(qs[1].credited, 500);
+  assert.equal(qs[1].balance, 2000);
+  assert.equal(qs[2].status, 'Due');
+  assert.equal(qs[3].status, 'Due');
+
+  const oddQs = computeQuarterlyBreakdown(10003, 10003);
+  const oddTotal = oddQs.reduce((sum, q) => sum + q.due, 0);
+  assert.equal(oddTotal, 10003);
+  assert.ok(oddQs.every(q => q.status === 'Paid'));
+
+  assert.equal(isOtherFeePayment({ payment_for: 'Books (1x @ ₱3,500.00)', remarks: '[other_fee]' }), true);
+  assert.equal(isOtherFeePayment({ payment_for: 'Tuition Fee', remarks: '2nd installment' }), false);
+
+  const appCode = fs.readFileSync(path.join(rootDir, 'src', 'App.jsx'), 'utf8');
+  const sideCode = fs.readFileSync(path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'), 'utf8');
+  const balCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'student', 'StudentBalancePage.jsx'), 'utf8');
+
+  assert.ok(appCode.includes('StudentBalancePage') && appCode.includes('path="balance"'));
+  assert.ok(sideCode.includes('/student/balance') && sideCode.includes('My Balance'));
+  assert.ok(balCode.includes("from('student_finances')") && balCode.includes("from('payments')"));
+  assert.ok(!/\.(insert|update|upsert|delete)\s*\(/.test(balCode), 'StudentBalancePage must be strictly read-only');
 });
 
 console.log('----------------------------------------------------');

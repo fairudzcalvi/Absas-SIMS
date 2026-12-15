@@ -356,3 +356,50 @@ export function resolveAutoSiblingEligibility({
     canAutoApply: eligible && !alreadyHasSibling && !secondaryGrantId,
   };
 }
+
+/**
+ * Splits a student's net annual assessment across Q1-Q4 installment milestones
+ * and allocates cumulative tuition/misc payments sequentially starting from Q1.
+ */
+export function computeQuarterlyBreakdown(netAssessment, amountPaid = 0) {
+  const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+  const net = Math.max(0, round2(netAssessment));
+  const paid = Math.max(0, round2(amountPaid));
+
+  const qBase = Math.floor(net / 4);
+  const qRemainder = round2(net - (qBase * 3));
+
+  const quarters = [
+    { id: 'Q1', code: '1Q', name: '1st Quarter (Enrollment / Prelims)', due: qBase,      targetDate: 'August 31' },
+    { id: 'Q2', code: '2Q', name: '2nd Quarter (Midterms)',             due: qBase,      targetDate: 'October 31' },
+    { id: 'Q3', code: '3Q', name: '3rd Quarter (Semi-Finals)',          due: qBase,      targetDate: 'January 31' },
+    { id: 'Q4', code: '4Q', name: '4th Quarter (Finals & Clearance)',   due: qRemainder, targetDate: 'March 31' },
+  ];
+
+  let remainingPaid = paid;
+  return quarters.map(q => {
+    const credited = round2(Math.min(q.due, remainingPaid));
+    remainingPaid = Math.max(0, round2(remainingPaid - credited));
+    const balance = Math.max(0, round2(q.due - credited));
+
+    let status = 'Due';
+    if (balance <= 0.005 || q.due === 0) {
+      status = 'Paid';
+    } else if (credited > 0) {
+      status = 'Partial';
+    }
+
+    return {
+      ...q,
+      credited,
+      balance,
+      status,
+    };
+  });
+}
+
+/** Identify non-tuition Official Receipt transactions recorded via Other School Fees (Paid Now). */
+export function isOtherFeePayment(payment) {
+  if (!payment) return false;
+  return /\(\d+x @ ₱/i.test(payment.payment_for || '') || (payment.remarks || '').toLowerCase().includes('[other_fee]');
+}

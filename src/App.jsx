@@ -30,6 +30,7 @@ import StudentGradesPage      from './pages/student/StudentGradesPage';
 import StudentSchedulesPage   from './pages/student/StudentSchedulesPage';
 import StudentAttendancePage  from './pages/student/StudentAttendancePage';
 import StudentTranscriptPage  from './pages/student/StudentTranscriptPage';
+import StudentBalancePage     from './pages/student/StudentBalancePage';
 
 function App() {
   return (
@@ -70,6 +71,7 @@ function App() {
             <Route path="schedules"  element={<StudentSchedulesPage />} />
             <Route path="attendance" element={<StudentAttendancePage />} />
             <Route path="transcript" element={<StudentTranscriptPage />} />
+            <Route path="balance"    element={<StudentBalancePage />} />
           </Route>
 
           {/* Catch-all */}
