@@ -549,6 +549,7 @@ test('Archived records forbid Delete everywhere, Teachers cannot edit when archi
   assert.ok(stuCode.includes('isArchivedOrGraduated(deleteTarget)'), 'Students handleDelete must forbid deleting archived or graduated records');
   assert.ok(stuCode.includes("statusTab === 'graduated' && !isGraduatedStudent(s)"), 'StudentsPage must isolate Graduated records into their own tab');
   assert.ok(stuCode.includes('!isGraduatedStudent(s) &&'), 'Archived classification must exclude Graduated students');
+  assert.ok(stuCode.includes("statusTab !== 'active' && syFilter"), 'Students School Year filter should scope to Graduated, Archived, and All views');
   assert.ok(stuCode.includes('School Year (Graduated / Record)'), 'Students filter bar must let admins search/filter graduated students by School Year');
 
   const trCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'), 'utf8');

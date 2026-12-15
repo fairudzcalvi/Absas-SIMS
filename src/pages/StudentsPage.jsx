@@ -439,8 +439,8 @@ export default function StudentsPage() {
     if (statusTab === 'graduated' && !isGraduatedStudent(s)) return false;
     if (statusTab === 'archived' && !isArchivedStudent(s)) return false;
 
-    // School Year filter (especially helpful when locating graduated / archived students by S.Y.)
-    if (syFilter) {
+    // School Year filter (applies in Graduated, Archived, and All Records views)
+    if (statusTab !== 'active' && syFilter) {
       const targetSyLabel = schoolYears.find(y => String(y.id) === String(syFilter))?.year_label || '';
       const hasSyId = (s._syIds || []).includes(String(syFilter));
       const hasSyLabel = Boolean(targetSyLabel) && (s._syLabels || []).includes(targetSyLabel);
@@ -1156,7 +1156,10 @@ export default function StudentsPage() {
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 className={`btn btn-sm ${statusTab === 'active' ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setStatusTab('active')}
+                onClick={() => {
+                  setStatusTab('active');
+                  setSyFilter('');
+                }}
               >
                 Active Students ({totalActive})
               </button>
@@ -1254,24 +1257,32 @@ export default function StudentsPage() {
                 <option value="Returnee">Returnee</option>
               </select>
             </div>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label>School Year (Graduated / Record)</label>
-              <select className="filter-select" style={{ width: '100%' }} value={syFilter} onChange={e => setSyFilter(e.target.value)}>
-                <option value="">All School Years</option>
-                {schoolYears.map(sy => (
-                  <option key={sy.id} value={sy.id}>
-                    S.Y. {sy.year_label}{sy.is_active ? ' (Active)' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {statusTab !== 'active' && (
+              <div className="form-group" style={{ marginBottom: 0 }}>
+                <label>
+                  {statusTab === 'graduated'
+                    ? 'Graduation School Year'
+                    : statusTab === 'archived'
+                      ? 'Archived School Year'
+                      : 'School Year (Graduated / Record)'}
+                </label>
+                <select className="filter-select" style={{ width: '100%' }} value={syFilter} onChange={e => setSyFilter(e.target.value)}>
+                  <option value="">All School Years</option>
+                  {schoolYears.map(sy => (
+                    <option key={sy.id} value={sy.id}>
+                      S.Y. {sy.year_label}{sy.is_active ? ' (Active)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Student</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
                   className="search-input"
                   style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
-                  placeholder="Name, LRN, ID, Section, or S.Y. (e.g. 2025-2026)..."
+                  placeholder={statusTab === 'active' ? 'Name, LRN, ID, or Section...' : 'Name, LRN, ID, Section, or S.Y. (e.g. 2025-2026)...'}
                   value={search}
                   onChange={e => setSearch(e.target.value)}
                 />
@@ -1306,7 +1317,7 @@ export default function StudentsPage() {
                 )}
               </div>
             </div>
-            {(gradeFilter || sectionFilter || genderFilter || typeFilter || syFilter || search.trim()) && (
+            {(gradeFilter || sectionFilter || genderFilter || typeFilter || (statusTab !== 'active' && syFilter) || search.trim()) && (
               <div className="form-group" style={{ marginBottom: 0, display: 'flex', alignItems: 'flex-end' }}>
                 <button
                   type="button"
