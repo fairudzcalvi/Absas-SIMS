@@ -10,6 +10,17 @@ import {
   calculateMonthlyInstallment,
   resolveAutoSiblingEligibility,
 } from '../utils/financeRules';
+import {
+  FEE_SCOPE_OPTIONS,
+  FEE_FILTER_OPTIONS,
+  formatFeeScopeLabel,
+  createSchoolFeeChargeRecord,
+  resolveTargetFeeAccounts,
+  getStudentFeeChargesForSy,
+  matchesFeeScopeFilter,
+  fetchSchoolFeesRegistry,
+  saveSchoolFeesRegistry,
+} from '../utils/schoolFeesRegistry';
 
 /* ── SVG Icons ─────────────────────────────────────────── */
 function IcoFinance() {
@@ -218,6 +229,7 @@ export default function FinancePage() {
   const [strands, setStrands]           = useState([]);
   const [sections, setSections]         = useState([]);
   const [enrollments, setEnrollments]   = useState([]);
+  const [feeCharges, setFeeCharges]     = useState([]);
   const [loading, setLoading]           = useState(true);
   const [dbNotice, setDbNotice]         = useState('');
 
@@ -229,6 +241,7 @@ export default function FinancePage() {
   const [sectionFilter, setSectionFilter]       = useState('');
   const [studentFilter, setStudentFilter]       = useState('');
   const [statusFilter, setStatusFilter]         = useState('');
+  const [feeScopeFilter, setFeeScopeFilter]     = useState('');
   const [search, setSearch]                     = useState('');
 
   const effectiveSy = (schoolYears || []).find(sy => String(sy.id) === String(schoolYearFilter)) || currentSy;
@@ -251,8 +264,16 @@ export default function FinancePage() {
 
   // ── Button 2: Other School Fees State ───────────────────────
   const [otherFeesModalOpen, setOtherFeesModalOpen] = useState(false);
+  const [otherFeesTab, setOtherFeesTab]             = useState('add'); // 'add' | 'log'
+  const [otherFeesLogFilter, setOtherFeesLogFilter] = useState('');
+  const [reverseFeeTarget, setReverseFeeTarget]     = useState(null);
+  const [reversingFee, setReversingFee]             = useState(false);
   const [otherFeesStudent, setOtherFeesStudent]     = useState(null);
   const [otherFeesForm, setOtherFeesForm]           = useState(() => ({
+    billing_mode:     'assess',
+    scope:            'all',
+    target_grade:     '',
+    target_section_id:'',
     fee_catalog_id:   'books',
     fee_name:         'Books & Learning Materials',
     unit_price:       3500,
@@ -263,6 +284,7 @@ export default function FinancePage() {
     or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
     reference_number: '',
     remarks:          '',
+    openReceiptNow:   false,
   }));
   const [savingOtherFees, setSavingOtherFees]       = useState(false);
   const [otherFeesError, setOtherFeesError]         = useState('');
@@ -369,9 +391,13 @@ export default function FinancePage() {
         setFinances(finData ?? []);
       }
 
-      // 5. Fetch Dynamic Fee Matrix
-      const feesData = await fetchFeeMatrix(supabase);
+      // 5. Fetch Dynamic Fee Matrix & Additional Fee Charges Registry
+      const [feesData, chargesData] = await Promise.all([
+        fetchFeeMatrix(supabase),
+        fetchSchoolFeesRegistry(supabase),
+      ]);
       setFeeMatrix(feesData);
+      setFeeCharges(chargesData);
 
     } catch (err) {
       setDbNotice(err.message);
@@ -528,12 +554,21 @@ export default function FinancePage() {
       scholarship: sch,
       secondaryScholarship: secSch,
       strand: str,
+      feeCharges: getStudentFeeChargesForSy(feeCharges, student.student_record_id, effectiveSy),
       inSelectedSy,
       siblingInfo,
     };
   });
 
-  /* Filtered list (Receivables by School Year, Grade, Section, Individual Student, Status, Search) */
+  const syFeeCharges = (feeCharges ?? [])
+    .filter(c => {
+      if (effectiveSy?.id && c.school_year_id) return String(c.school_year_id) === String(effectiveSy.id);
+      if (effectiveSy?.year_label && c.school_year_label) return c.school_year_label === effectiveSy.year_label;
+      return true;
+    })
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+
+  /* Filtered list (Receivables by School Year, Grade, Section, Individual Student, Status, Fee Scope, Search) */
   const filteredAccounts = studentAccounts.filter(acc => {
     const s = acc.student;
     if (!acc.inSelectedSy) return false;
@@ -555,6 +590,8 @@ export default function FinancePage() {
         return false;
       }
     }
+
+    if (feeScopeFilter && !matchesFeeScopeFilter(acc.feeCharges, feeScopeFilter)) return false;
 
     if (search) {
       const q = search.toLowerCase();
@@ -606,27 +643,35 @@ export default function FinancePage() {
   }
 
   /* ── 2. Open Other School Fees Modal ──────────────────── */
-  function openOtherFeesModal(acc = null) {
-    if (isReadOnlySy) {
-      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before recording other fees.`);
+  function openOtherFeesModal(acc = null, initialTab = 'add') {
+    if (isReadOnlySy && initialTab === 'add') {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before adding or recording fees.`);
       return;
     }
     const fallbackAcc = filteredAccounts[0] || syScopedAccounts[0] || null;
+    const isRowSpecific = Boolean(acc);
     const chosenAcc = acc || fallbackAcc;
     const targetStudent = chosenAcc ? chosenAcc.student : null;
     setOtherFeesStudent(targetStudent);
+    setOtherFeesTab(initialTab);
+    setReverseFeeTarget(null);
     const defaultCatalog = OTHER_FEES_CATALOG[0];
     setOtherFeesForm({
-      fee_catalog_id:   defaultCatalog.id,
-      fee_name:         defaultCatalog.name,
-      unit_price:       defaultCatalog.defaultAmount,
-      quantity:         1,
-      total_amount:     defaultCatalog.defaultAmount,
-      payment_date:     new Date().toISOString().split('T')[0],
-      payment_method:   'Cash',
-      or_number:        `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
-      reference_number: '',
-      remarks:          '',
+      billing_mode:      isRowSpecific ? 'paid' : 'assess',
+      scope:             isRowSpecific ? 'student' : (gradeFilter ? 'grade' : sectionFilter ? 'section' : 'all'),
+      target_grade:      gradeFilter || String(chosenAcc?.gradeLevel || ''),
+      target_section_id: sectionFilter || String(chosenAcc?.sectionId || ''),
+      fee_catalog_id:    defaultCatalog.id,
+      fee_name:          defaultCatalog.name,
+      unit_price:        defaultCatalog.defaultAmount,
+      quantity:          1,
+      total_amount:      defaultCatalog.defaultAmount,
+      payment_date:      new Date().toISOString().split('T')[0],
+      payment_method:    'Cash',
+      or_number:         `OR-${activeOrYear}-${Math.floor(1000 + Math.random() * 9000)}`,
+      reference_number:  '',
+      remarks:           '',
+      openReceiptNow:    false,
     });
     setOtherFeesError('');
     setOtherFeesModalOpen(true);
@@ -803,11 +848,25 @@ export default function FinancePage() {
     return res.data;
   }
 
-  /* Submit Other School Fee Payment */
+  /* Submit Other School Fee (Individual, Grade Level, Section, or All Students) */
   async function handleSaveOtherFees(e) {
     e.preventDefault();
-    if (!otherFeesStudent || !otherFeesForm.total_amount || Number(otherFeesForm.total_amount) <= 0) {
-      setOtherFeesError('Please select a student and specify a valid fee amount.');
+    const amount = round2(otherFeesForm.total_amount);
+    if (!otherFeesForm.fee_name?.trim() || !amount || amount <= 0) {
+      setOtherFeesError('Please enter a valid fee description and amount greater than 0.');
+      return;
+    }
+
+    const targets = resolveTargetFeeAccounts({
+      accounts: studentAccounts,
+      scope: otherFeesForm.scope,
+      studentId: otherFeesStudent?.student_record_id || '',
+      gradeLevel: otherFeesForm.target_grade,
+      sectionId: otherFeesForm.target_section_id,
+      sections,
+    });
+    if (targets.length === 0) {
+      setOtherFeesError('No enrolled students match the selected fee target scope.');
       return;
     }
 
@@ -815,51 +874,209 @@ export default function FinancePage() {
     setOtherFeesError('');
 
     try {
-      const studentId = otherFeesStudent.student_record_id;
-      const amount = Number(otherFeesForm.total_amount);
-      const acc = studentAccounts.find(a => a.student.student_record_id === studentId);
-
-      const rawItemDesc = `${otherFeesForm.fee_name} (${otherFeesForm.quantity}x @ ₱${Number(otherFeesForm.unit_price).toLocaleString()})`;
-      const itemDesc = rawItemDesc.length > 150 ? `${rawItemDesc.slice(0, 147)}...` : rawItemDesc;
-
       const syId = effectiveSy?.id || activeSchoolYear?.id || null;
-
-      // Insert into payments transaction log
-      const createdPayment = await insertPaymentRecord({
-        student_record_id: studentId,
-        amount:            amount,
-        payment_date:      otherFeesForm.payment_date,
-        payment_method:    otherFeesForm.payment_method,
-        payment_for:       itemDesc,
-        or_number:         otherFeesForm.or_number,
-        reference_number:  otherFeesForm.reference_number || null,
-        remarks:           otherFeesForm.remarks?.trim() ? `${otherFeesForm.remarks.trim()} [other_fee]` : '[other_fee]',
-        school_year_id:    syId,
+      const syLabel = effectiveSy?.year_label || activeSchoolYear?.year_label || '2026-2027';
+      const cleanName = otherFeesForm.fee_name.trim();
+      const selSecObj = sections.find(sc => String(sc.id) === String(otherFeesForm.target_section_id));
+      const secLabel = selSecObj ? `Grade ${selSecObj.grade_level} - ${selSecObj.section_name}` : '';
+      const chargeRecord = createSchoolFeeChargeRecord({
+        school_year_id: syId || null,
+        school_year_label: syLabel,
+        fee_catalog_id: otherFeesForm.fee_catalog_id,
+        fee_name: cleanName,
+        unit_price: Number(otherFeesForm.unit_price || 0),
+        quantity: Number(otherFeesForm.quantity || 1),
+        total_amount: amount,
+        scope: otherFeesForm.scope,
+        target_grade: otherFeesForm.scope === 'grade' ? Number(otherFeesForm.target_grade) : null,
+        target_section_id: otherFeesForm.scope === 'section' ? otherFeesForm.target_section_id : null,
+        target_section_label: otherFeesForm.scope === 'section' ? secLabel : '',
+        student_record_ids: targets.map(t => Number(t.student.student_record_id)),
+        billing_mode: otherFeesForm.billing_mode,
+        remarks: otherFeesForm.remarks?.trim() || '',
       });
+      const scopeLabel = formatFeeScopeLabel(chargeRecord);
 
-      setOtherFeesModalOpen(false);
-      await fetchData();
+      if (otherFeesForm.billing_mode === 'assess') {
+        // Bill / Add fee directly onto each targeted student's S.Y. miscellaneous_fee balance
+        let liveFinQuery = supabase.from('student_finances').select('*');
+        if (syId && syLabel) {
+          liveFinQuery = liveFinQuery.or(`school_year_id.eq.${syId},school_year.eq.${syLabel}`);
+        } else if (syId) {
+          liveFinQuery = liveFinQuery.eq('school_year_id', syId);
+        }
+        const { data: liveFinRows, error: liveFinErr } = await liveFinQuery;
+        if (liveFinErr) throw liveFinErr;
 
-      // Show confirmation notice with optional receipt viewer
-      setSuccessNotice({
-        text: `Fee payment of ${peso(amount)} for ${otherFeesStudent.first_name} ${otherFeesStudent.last_name} (${otherFeesForm.fee_name}) has been confirmed and posted.`,
-        payment: createdPayment,
-        student: otherFeesStudent,
-        finance: acc,
-      });
+        for (const acc of targets) {
+          const stuId = acc.student.student_record_id;
+          const liveFin = (liveFinRows ?? []).find(f => String(f.student_record_id) === String(stuId));
+          if (liveFin) {
+            const newMisc = round2(Number(liveFin.miscellaneous_fee || 0) + amount);
+            const tuitionVal = Number(liveFin.tuition_fee ?? acc.tuition);
+            const discountVal = Number(liveFin.discount_amount ?? acc.discount);
+            const paidAmt = Number(liveFin.amount_paid || 0);
+            const netNew = Math.max(0, round2(tuitionVal + newMisc - discountVal));
+            const newStatus = (netNew <= 0 || paidAmt >= netNew) ? 'paid' : paidAmt > 0 ? 'partial' : 'unpaid';
+            const idCol = liveFin.finance_id ? 'finance_id' : 'id';
+            const idVal = liveFin.finance_id || liveFin.id;
+            let upd = supabase.from('student_finances').update({ miscellaneous_fee: newMisc, status: newStatus });
+            upd = idVal ? upd.eq(idCol, idVal) : upd.eq('student_record_id', stuId);
+            const { error: uErr } = await upd;
+            if (uErr) throw uErr;
+          } else {
+            const newMisc = round2(Number(acc.misc || 0) + amount);
+            const netNew = Math.max(0, round2(Number(acc.tuition || 0) + newMisc - Number(acc.discount || 0)));
+            const newStatus = netNew <= 0 ? 'paid' : 'unpaid';
+            const finFull = {
+              student_record_id:        stuId,
+              tuition_fee:              acc.tuition,
+              miscellaneous_fee:        newMisc,
+              scholarship_id:           acc.scholarship?.id || acc.student.scholarship_id || null,
+              secondary_scholarship_id: acc.secondaryScholarship?.id || null,
+              discount_amount:          acc.discount || 0,
+              discount_breakdown:       acc.discountBreakdown || [],
+              is_transferee_prorated:   Boolean(acc.isTransferee && acc.monthsElapsed > 0),
+              months_elapsed:           acc.monthsElapsed || 0,
+              prorated_months:          acc.remainingMonths || 10,
+              amount_paid:              0,
+              status:                   newStatus,
+              school_year:              syLabel,
+              school_year_id:           syId,
+            };
+            let { error: insErr } = await supabase.from('student_finances').insert([finFull]);
+            if (insErr && /column|schema cache|42703/i.test(insErr.message || '')) {
+              ({ error: insErr } = await supabase.from('student_finances').insert([{
+                student_record_id: stuId,
+                tuition_fee:       acc.tuition,
+                miscellaneous_fee: newMisc,
+                scholarship_id:    acc.scholarship?.id || acc.student.scholarship_id || null,
+                discount_amount:   acc.discount || 0,
+                amount_paid:       0,
+                status:            newStatus,
+                school_year:       syLabel,
+              }]));
+            }
+            if (insErr) throw insErr;
+          }
+        }
 
-      if (otherFeesForm.openReceiptNow) {
-        setViewReceipt({
-          payment: createdPayment,
-          student: otherFeesStudent,
-          finance: acc,
+        const existingReg = await fetchSchoolFeesRegistry(supabase);
+        await saveSchoolFeesRegistry(supabase, [...existingReg, chargeRecord]);
+
+        setOtherFeesModalOpen(false);
+        await fetchData();
+        setSuccessNotice({
+          text: `Added ${cleanName} (${peso(amount)} per student) to ${targets.length} student balance(s) [${scopeLabel}].`,
         });
-      }
+      } else {
+        // Record paid receipt(s) for single or bulk target students
+        const rawItemDesc = `${cleanName} (${otherFeesForm.quantity}x @ ₱${Number(otherFeesForm.unit_price).toLocaleString()})`;
+        const itemDesc = rawItemDesc.length > 150 ? `${rawItemDesc.slice(0, 147)}...` : rawItemDesc;
+        const remarksWithTag = `${otherFeesForm.remarks?.trim() ? `${otherFeesForm.remarks.trim()} ` : ''}[other_fee] [scope:${otherFeesForm.scope}]`;
 
+        let lastPayment = null;
+        for (let i = 0; i < targets.length; i++) {
+          const acc = targets[i];
+          const orNum = targets.length === 1
+            ? otherFeesForm.or_number
+            : `${otherFeesForm.or_number}-${i + 1}`;
+          lastPayment = await insertPaymentRecord({
+            student_record_id: acc.student.student_record_id,
+            amount,
+            payment_date:      otherFeesForm.payment_date,
+            payment_method:    otherFeesForm.payment_method,
+            payment_for:       itemDesc,
+            or_number:         orNum,
+            reference_number:  otherFeesForm.reference_number || null,
+            remarks:           remarksWithTag,
+            school_year_id:    syId,
+          });
+        }
+
+        const existingReg = await fetchSchoolFeesRegistry(supabase);
+        await saveSchoolFeesRegistry(supabase, [...existingReg, chargeRecord]);
+
+        setOtherFeesModalOpen(false);
+        await fetchData();
+
+        if (targets.length === 1) {
+          const singleAcc = targets[0];
+          setSuccessNotice({
+            text: `Fee payment of ${peso(amount)} for ${singleAcc.student.first_name} ${singleAcc.student.last_name} (${cleanName}) has been confirmed and posted.`,
+            payment: lastPayment,
+            student: singleAcc.student,
+            finance: singleAcc,
+          });
+          if (otherFeesForm.openReceiptNow) {
+            setViewReceipt({
+              payment: lastPayment,
+              student: singleAcc.student,
+              finance: singleAcc,
+            });
+          }
+        } else {
+          setSuccessNotice({
+            text: `Recorded paid fee receipts (${cleanName}, ${peso(amount)} each) for ${targets.length} student(s) [${scopeLabel}].`,
+          });
+        }
+      }
     } catch (err) {
-      setOtherFeesError(err.message || 'Error recording other fee payment.');
+      setOtherFeesError(err.message || 'Error saving other school fee.');
     } finally {
       setSavingOtherFees(false);
+    }
+  }
+
+  /* Reverse an assessed fee batch across affected students */
+  async function handleConfirmReverseFee(charge) {
+    if (!charge || isReadOnlySy) return;
+    setReversingFee(true);
+    setOtherFeesError('');
+    try {
+      const syId = effectiveSy?.id || activeSchoolYear?.id || null;
+      const syLabel = effectiveSy?.year_label || activeSchoolYear?.year_label || '';
+
+      if (charge.billing_mode === 'assess') {
+        let liveFinQuery = supabase.from('student_finances').select('*');
+        if (syId && syLabel) {
+          liveFinQuery = liveFinQuery.or(`school_year_id.eq.${syId},school_year.eq.${syLabel}`);
+        } else if (syId) {
+          liveFinQuery = liveFinQuery.eq('school_year_id', syId);
+        }
+        const { data: liveFinRows, error: liveFinErr } = await liveFinQuery;
+        if (liveFinErr) throw liveFinErr;
+
+        const targetIds = new Set((charge.student_record_ids || []).map(String));
+        for (const fin of liveFinRows ?? []) {
+          if (!targetIds.has(String(fin.student_record_id))) continue;
+          const newMisc = Math.max(0, round2(Number(fin.miscellaneous_fee || 0) - Number(charge.total_amount || 0)));
+          const tuitionVal = Number(fin.tuition_fee || 0);
+          const discountVal = Number(fin.discount_amount || 0);
+          const paidAmt = Number(fin.amount_paid || 0);
+          const netNew = Math.max(0, round2(tuitionVal + newMisc - discountVal));
+          const newStatus = (netNew <= 0 || paidAmt >= netNew) ? 'paid' : paidAmt > 0 ? 'partial' : 'unpaid';
+          const idCol = fin.finance_id ? 'finance_id' : 'id';
+          const idVal = fin.finance_id || fin.id;
+          let upd = supabase.from('student_finances').update({ miscellaneous_fee: newMisc, status: newStatus });
+          upd = idVal ? upd.eq(idCol, idVal) : upd.eq('student_record_id', fin.student_record_id);
+          const { error: uErr } = await upd;
+          if (uErr) throw uErr;
+        }
+      }
+
+      const existingReg = await fetchSchoolFeesRegistry(supabase);
+      const nextReg = existingReg.filter(c => String(c.id) !== String(charge.id));
+      await saveSchoolFeesRegistry(supabase, nextReg);
+      setReverseFeeTarget(null);
+      await fetchData();
+      setSuccessNotice({
+        text: `Removed fee "${charge.fee_name}" (${formatFeeScopeLabel(charge)}) and updated affected student balances.`,
+      });
+    } catch (err) {
+      setOtherFeesError(err.message || 'Error reversing added fee.');
+    } finally {
+      setReversingFee(false);
     }
   }
 
@@ -1466,6 +1683,14 @@ export default function FinancePage() {
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Added Fee Scope</label>
+              <select className="filter-select" style={{ width: '100%' }} value={feeScopeFilter} onChange={e => setFeeScopeFilter(e.target.value)}>
+                {FEE_FILTER_OPTIONS.map(opt => (
+                  <option key={opt.value || 'all-scopes'} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Search Student Account</label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <input
@@ -1507,7 +1732,7 @@ export default function FinancePage() {
               </div>
             </div>
           </div>
-          {(gradeFilter || sectionFilter || studentFilter || statusFilter || search || schoolYearFilter) && (
+          {(gradeFilter || sectionFilter || studentFilter || statusFilter || feeScopeFilter || search || schoolYearFilter) && (
             <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px solid #f0f0f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '12px', color: '#555' }}>
               <div>
                 Showing <strong>{filteredAccounts.length}</strong> account(s) | Filtered Pending Receivables:{' '}
@@ -1525,6 +1750,7 @@ export default function FinancePage() {
                   setSectionFilter('');
                   setStudentFilter('');
                   setStatusFilter('');
+                  setFeeScopeFilter('');
                   setSearch('');
                 }}
               >
@@ -1568,6 +1794,32 @@ export default function FinancePage() {
                           <span style={{ display: 'inline-block', marginTop: '2px', background: '#fef3c7', color: '#92400e', fontSize: '10px', fontWeight: '700', padding: '1px 6px', borderRadius: '4px' }}>
                             Transferee{acc.monthsElapsed > 0 ? ` (${10 - acc.monthsElapsed}/10 mos)` : ''}
                           </span>
+                        )}
+                        {acc.feeCharges?.length > 0 && (
+                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '3px' }}>
+                            {acc.feeCharges.slice(0, 2).map(ch => (
+                              <span
+                                key={ch.id}
+                                title={`${ch.fee_name} (${formatFeeScopeLabel(ch)}) — ${peso(ch.total_amount)} [${ch.billing_mode === 'assess' ? 'Added to Balance' : 'Paid Receipt'}]`}
+                                style={{
+                                  display: 'inline-block',
+                                  fontSize: '10px',
+                                  fontWeight: '700',
+                                  padding: '1px 6px',
+                                  borderRadius: '4px',
+                                  background: ch.scope === 'all' ? '#e0f2fe' : '#f3e8ff',
+                                  color: ch.scope === 'all' ? '#0369a1' : '#6d28d9',
+                                }}
+                              >
+                                +{ch.fee_name} ({ch.scope === 'all' ? 'For All' : ch.scope === 'grade' ? `Gr ${ch.target_grade}` : ch.scope === 'section' ? 'Section' : 'Individual'})
+                              </span>
+                            ))}
+                            {acc.feeCharges.length > 2 && (
+                              <span style={{ fontSize: '10px', color: '#6b7280', fontWeight: '600' }}>
+                                +{acc.feeCharges.length - 2} more
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td>
@@ -1975,206 +2227,499 @@ export default function FinancePage() {
         </div>
       )}
 
-      {/* ── Button 2: Other School Fees Modal ── */}
-      {otherFeesModalOpen && (
-        <div className="modal active" onClick={e => { if (e.target === e.currentTarget) setOtherFeesModalOpen(false); }}>
-          <div className="modal-content" style={{ maxWidth: '620px' }}>
-            <div className="modal-header">
-              <h3 className="modal-title"><IcoOtherFees /> Other School Fees &amp; Official Receipt</h3>
-              <button className="modal-close" onClick={() => setOtherFeesModalOpen(false)}><IcoClose /></button>
-            </div>
-            <form onSubmit={handleSaveOtherFees}>
-              <div className="modal-body">
-                {otherFeesError && (
-                  <div style={{ color: '#dc3545', background: '#f8d7da', padding: '10px 14px', borderRadius: '6px', marginBottom: '14px', fontSize: '13px' }}>
-                    {otherFeesError}
-                  </div>
-                )}
+      {/* ── Button 2: Other School Fees Modal (Individual / Grade / Section / School-Wide) ── */}
+      {otherFeesModalOpen && (() => {
+        const otherFeeTargets = resolveTargetFeeAccounts({
+          accounts: studentAccounts,
+          scope: otherFeesForm.scope,
+          studentId: otherFeesStudent?.student_record_id || '',
+          gradeLevel: otherFeesForm.target_grade,
+          sectionId: otherFeesForm.target_section_id,
+          sections,
+        });
+        const unitTotal = Number(otherFeesForm.total_amount || 0);
+        const filteredLogCharges = syFeeCharges.filter(c => {
+          if (otherFeesLogFilter === 'for_all') return c.scope === 'all';
+          if (otherFeesLogFilter === 'not_for_all') return c.scope !== 'all';
+          if (otherFeesLogFilter) return c.scope === otherFeesLogFilter;
+          return true;
+        });
 
-                {/* Student Selection */}
-                <div className="form-group">
-                  <label>Select Enrolled Student *</label>
-                  <select
-                    value={otherFeesStudent?.student_record_id || ''}
-                    onChange={e => {
-                      const stu = students.find(s => String(s.student_record_id) === e.target.value);
-                      setOtherFeesStudent(stu || null);
-                    }}
-                    required
-                  >
-                    <option value="">Choose a student...</option>
-                    {syScopedAccounts.map(acc => {
-                      const s = acc.student;
-                      return (
-                        <option key={s.student_record_id} value={s.student_record_id}>
-                          {s.last_name}, {s.first_name} (LRN: {s.lrn_id || s.student_id || '—'}) — Gr {acc.gradeLevel}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
+        return (
+          <div className="modal active" onClick={e => { if (e.target === e.currentTarget && !savingOtherFees && !reversingFee) setOtherFeesModalOpen(false); }}>
+            <div className="modal-content" style={{ maxWidth: '660px' }}>
+              <div className="modal-header">
+                <h3 className="modal-title"><IcoOtherFees /> Other School Fees &amp; Bulk Billing</h3>
+                <button className="modal-close" onClick={() => !savingOtherFees && !reversingFee && setOtherFeesModalOpen(false)}><IcoClose /></button>
+              </div>
 
-                {/* Other Fees Category Selector */}
-                <div className="form-group">
-                  <label>Fee Category / Item *</label>
-                  <select
-                    value={otherFeesForm.fee_catalog_id}
-                    onChange={e => handleSelectOtherFeeItem(e.target.value)}
-                    required
-                  >
-                    {OTHER_FEES_CATALOG.map(item => (
-                      <option key={item.id} value={item.id}>
-                        {item.name} {Number(item.defaultAmount) > 0 ? `(₱${Number(item.defaultAmount).toLocaleString()})` : '(Editable Amount)'}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div style={{ display: 'flex', gap: '8px', padding: '10px 24px 0', borderBottom: '1px solid #e5e7eb', background: '#f9fafb' }}>
+                <button
+                  type="button"
+                  onClick={() => { setOtherFeesTab('add'); setOtherFeesError(''); }}
+                  style={{
+                    padding: '8px 14px',
+                    border: 'none',
+                    borderBottom: otherFeesTab === 'add' ? '3px solid #8B0000' : '3px solid transparent',
+                    background: 'transparent',
+                    fontWeight: otherFeesTab === 'add' ? '700' : '500',
+                    color: otherFeesTab === 'add' ? '#8B0000' : '#4b5563',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                  }}
+                >
+                  Add / Record School Fee
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOtherFeesTab('log'); setOtherFeesError(''); setReverseFeeTarget(null); }}
+                  style={{
+                    padding: '8px 14px',
+                    border: 'none',
+                    borderBottom: otherFeesTab === 'log' ? '3px solid #8B0000' : '3px solid transparent',
+                    background: 'transparent',
+                    fontWeight: otherFeesTab === 'log' ? '700' : '500',
+                    color: otherFeesTab === 'log' ? '#8B0000' : '#4b5563',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                  }}
+                >
+                  Added Fees Log ({syFeeCharges.length})
+                </button>
+              </div>
 
-                <div className="form-group">
-                  <label>Fee Description (Editable) *</label>
-                  <input
-                    value={otherFeesForm.fee_name}
-                    onChange={e => setOtherFeesForm(f => ({ ...f, fee_name: e.target.value }))}
-                    placeholder="e.g. Science Fair Kit, Misc Adjustment, Replacement ID"
-                    required
-                  />
-                </div>
+              {otherFeesTab === 'add' ? (
+                <form onSubmit={handleSaveOtherFees}>
+                  <div className="modal-body">
+                    {otherFeesError && (
+                      <div style={{ color: '#dc3545', background: '#f8d7da', padding: '10px 14px', borderRadius: '6px', marginBottom: '14px', fontSize: '13px' }}>
+                        {otherFeesError}
+                      </div>
+                    )}
 
-                <div className="form-grid">
-                  <div className="form-group">
-                    <label>Unit Price (₱) *</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={otherFeesForm.unit_price}
-                      placeholder="Enter amount (₱)"
-                      onChange={e => {
-                        const raw = e.target.value;
-                        const unit = Number(raw || 0);
-                        setOtherFeesForm(f => ({
-                          ...f,
-                          unit_price: raw,
-                          total_amount: raw === '' ? '' : unit * Number(f.quantity || 1),
-                        }));
-                      }}
-                      required
-                    />
-                  </div>
-                  <div className="form-group">
-                    <label>Quantity</label>
-                    <input
-                      type="number"
-                      min="1"
-                      value={otherFeesForm.quantity}
-                      onChange={e => {
-                        const qty = Number(e.target.value);
-                        setOtherFeesForm(f => ({
-                          ...f,
-                          quantity: e.target.value,
-                          total_amount: Number(f.unit_price || 0) * qty,
-                        }));
-                      }}
-                      required
-                    />
-                  </div>
-                </div>
+                    {/* Posting Type: Add to Student Balance vs Record Immediate Payment */}
+                    <div className="form-group">
+                      <label>How Should This Fee Be Applied? *</label>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => setOtherFeesForm(f => ({ ...f, billing_mode: 'assess', openReceiptNow: false }))}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            border: otherFeesForm.billing_mode === 'assess' ? '2px solid #8B0000' : '1px solid #d1d5db',
+                            background: otherFeesForm.billing_mode === 'assess' ? '#fff5f5' : '#fff',
+                            textAlign: 'left',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <div style={{ fontWeight: '700', fontSize: '12.5px', color: '#8B0000' }}>Add to Balance (Bill Students)</div>
+                          <div style={{ fontSize: '11px', color: '#555', marginTop: '2px' }}>Adds fee to student assessment &amp; balance until paid.</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOtherFeesForm(f => ({ ...f, billing_mode: 'paid' }))}
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            border: otherFeesForm.billing_mode === 'paid' ? '2px solid #b45309' : '1px solid #d1d5db',
+                            background: otherFeesForm.billing_mode === 'paid' ? '#fffbeb' : '#fff',
+                            textAlign: 'left',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <div style={{ fontWeight: '700', fontSize: '12.5px', color: '#92400e' }}>Record Paid Receipt Now</div>
+                          <div style={{ fontSize: '11px', color: '#555', marginTop: '2px' }}>Walk-in payment receipt for non-tuition items.</div>
+                        </button>
+                      </div>
+                    </div>
 
-                {/* Total Computed Fee Card */}
-                <div style={{
-                  background: '#fef3c7',
-                  border: '1px solid #fde68a',
-                  padding: '12px 16px',
-                  borderRadius: '8px',
-                  marginBottom: '16px',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                }}>
-                  <div>
-                    <div style={{ fontSize: '12px', color: '#92400e', fontWeight: 'bold' }}>TOTAL OTHER FEE PAYABLE:</div>
-                    <div style={{ fontSize: '13px', color: '#b45309' }}>{otherFeesForm.fee_name} &times; {otherFeesForm.quantity}</div>
-                  </div>
-                  <div style={{ fontSize: '20px', fontWeight: 'bold', color: '#92400e' }}>
-                    {peso(otherFeesForm.total_amount)}
-                  </div>
-                </div>
+                    {/* Target Audience Scope Filter (For All / By Grade / By Section / Individual Student) */}
+                    <div className="form-group">
+                      <label>Apply Fee To (Scope Filter) *</label>
+                      <select
+                        value={otherFeesForm.scope}
+                        onChange={e => {
+                          const nextScope = e.target.value;
+                          setOtherFeesForm(f => ({
+                            ...f,
+                            scope: nextScope,
+                            target_grade: nextScope === 'grade' && !f.target_grade ? (gradeFilter || '1') : f.target_grade,
+                          }));
+                        }}
+                      >
+                        {FEE_SCOPE_OPTIONS.map(opt => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </div>
 
-                <div className="form-grid">
-                  <div className="form-group">
-                    <label>Official Receipt (OR) # *</label>
-                    <input
-                      value={otherFeesForm.or_number}
-                      maxLength={50}
-                      onChange={e => setOtherFeesForm(f => ({ ...f, or_number: e.target.value }))}
-                      required
-                    />
+                    {otherFeesForm.scope === 'student' && (
+                      <div className="form-group">
+                        <label>Select Enrolled Student *</label>
+                        <select
+                          value={otherFeesStudent?.student_record_id || ''}
+                          onChange={e => {
+                            const stu = students.find(s => String(s.student_record_id) === e.target.value);
+                            setOtherFeesStudent(stu || null);
+                          }}
+                          required
+                        >
+                          <option value="">Choose a student...</option>
+                          {syScopedAccounts.map(acc => {
+                            const s = acc.student;
+                            return (
+                              <option key={s.student_record_id} value={s.student_record_id}>
+                                {s.last_name}, {s.first_name} (LRN: {s.lrn_id || s.student_id || '—'}) — Gr {acc.gradeLevel}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+
+                    {otherFeesForm.scope === 'grade' && (
+                      <div className="form-group">
+                        <label>Target Grade Level *</label>
+                        <select
+                          value={otherFeesForm.target_grade}
+                          onChange={e => setOtherFeesForm(f => ({ ...f, target_grade: e.target.value }))}
+                          required
+                        >
+                          <option value="">Choose Grade Level...</option>
+                          {GRADE_OPTIONS.map(g => (
+                            <option key={g.value} value={g.value}>{g.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {otherFeesForm.scope === 'section' && (
+                      <div className="form-group">
+                        <label>Target Section *</label>
+                        <select
+                          value={otherFeesForm.target_section_id}
+                          onChange={e => setOtherFeesForm(f => ({ ...f, target_section_id: e.target.value }))}
+                          required
+                        >
+                          <option value="">Choose Section...</option>
+                          {sections.map(sec => (
+                            <option key={sec.id} value={sec.id}>
+                              Grade {sec.grade_level} - {sec.section_name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* Live Target Audience Preview */}
+                    <div style={{
+                      background: otherFeeTargets.length > 0 ? '#eff6ff' : '#fef2f2',
+                      border: `1px solid ${otherFeeTargets.length > 0 ? '#bfdbfe' : '#fecaca'}`,
+                      color: otherFeeTargets.length > 0 ? '#1e40af' : '#991b1b',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      marginBottom: '14px',
+                    }}>
+                      <strong>Target Preview:</strong>{' '}
+                      {otherFeeTargets.length > 0 ? (
+                        <>
+                          Applies to <strong>{otherFeeTargets.length}</strong> enrolled student(s)
+                          {otherFeeTargets.length > 1 && unitTotal > 0
+                            ? ` • Total Combined Assessment: ${peso(unitTotal * otherFeeTargets.length)}`
+                            : ''}
+                          {' '}({otherFeeTargets.slice(0, 3).map(t => `${t.student.first_name} ${t.student.last_name}`).join(', ')}
+                          {otherFeeTargets.length > 3 ? `, +${otherFeeTargets.length - 3} more` : ''})
+                        </>
+                      ) : (
+                        'No enrolled students match the selected scope.'
+                      )}
+                    </div>
+
+                    {/* Other Fees Category Selector */}
+                    <div className="form-group">
+                      <label>Fee Category / Item *</label>
+                      <select
+                        value={otherFeesForm.fee_catalog_id}
+                        onChange={e => handleSelectOtherFeeItem(e.target.value)}
+                        required
+                      >
+                        {OTHER_FEES_CATALOG.map(item => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} {Number(item.defaultAmount) > 0 ? `(₱${Number(item.defaultAmount).toLocaleString()})` : '(Editable Amount)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="form-group">
+                      <label>Fee Description (Editable) *</label>
+                      <input
+                        value={otherFeesForm.fee_name}
+                        onChange={e => setOtherFeesForm(f => ({ ...f, fee_name: e.target.value }))}
+                        placeholder="e.g. Science Fair Kit, Graduation Fee, Books"
+                        required
+                      />
+                    </div>
+
+                    <div className="form-grid">
+                      <div className="form-group">
+                        <label>Unit Price (₱) *</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={otherFeesForm.unit_price}
+                          placeholder="Enter amount (₱)"
+                          onChange={e => {
+                            const raw = e.target.value;
+                            const unit = Number(raw || 0);
+                            setOtherFeesForm(f => ({
+                              ...f,
+                              unit_price: raw,
+                              total_amount: raw === '' ? '' : unit * Number(f.quantity || 1),
+                            }));
+                          }}
+                          required
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label>Quantity</label>
+                        <input
+                          type="number"
+                          min="1"
+                          value={otherFeesForm.quantity}
+                          onChange={e => {
+                            const qty = Number(e.target.value);
+                            setOtherFeesForm(f => ({
+                              ...f,
+                              quantity: e.target.value,
+                              total_amount: Number(f.unit_price || 0) * qty,
+                            }));
+                          }}
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    {/* Total Computed Fee Card */}
+                    <div style={{
+                      background: '#fef3c7',
+                      border: '1px solid #fde68a',
+                      padding: '12px 16px',
+                      borderRadius: '8px',
+                      marginBottom: '16px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}>
+                      <div>
+                        <div style={{ fontSize: '12px', color: '#92400e', fontWeight: 'bold' }}>FEE AMOUNT PER STUDENT:</div>
+                        <div style={{ fontSize: '13px', color: '#b45309' }}>{otherFeesForm.fee_name} &times; {otherFeesForm.quantity}</div>
+                      </div>
+                      <div style={{ fontSize: '20px', fontWeight: 'bold', color: '#92400e' }}>
+                        {peso(otherFeesForm.total_amount)}
+                      </div>
+                    </div>
+
+                    {otherFeesForm.billing_mode === 'paid' && (
+                      <div className="form-grid">
+                        <div className="form-group">
+                          <label>Official Receipt (OR) # {otherFeeTargets.length > 1 ? 'Base Prefix *' : '*'}</label>
+                          <input
+                            value={otherFeesForm.or_number}
+                            maxLength={50}
+                            onChange={e => setOtherFeesForm(f => ({ ...f, or_number: e.target.value }))}
+                            required
+                          />
+                        </div>
+                        <div className="form-group">
+                          <label>Payment Date *</label>
+                          <input
+                            type="date"
+                            value={otherFeesForm.payment_date}
+                            onChange={e => setOtherFeesForm(f => ({ ...f, payment_date: e.target.value }))}
+                            required
+                          />
+                        </div>
+                        <div className="form-group">
+                          <label>Payment Method</label>
+                          <select
+                            value={otherFeesForm.payment_method}
+                            onChange={e => setOtherFeesForm(f => ({ ...f, payment_method: e.target.value }))}
+                          >
+                            <option value="Cash">Cash</option>
+                            <option value="GCash">GCash</option>
+                            <option value="PayMaya">PayMaya</option>
+                            <option value="Bank Transfer">Bank Transfer (BDO/BPI)</option>
+                            <option value="Check">Check</option>
+                          </select>
+                        </div>
+                        <div className="form-group">
+                          <label>Transaction / Ref Number</label>
+                          <input
+                            value={otherFeesForm.reference_number}
+                            maxLength={100}
+                            onChange={e => setOtherFeesForm(f => ({ ...f, reference_number: e.target.value }))}
+                            placeholder="Optional (e.g. GCash Ref #)"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="form-group" style={{ gridColumn: '1 / -1' }}>
+                      <label>Billing / Cashier Notes</label>
+                      <input
+                        value={otherFeesForm.remarks}
+                        onChange={e => setOtherFeesForm(f => ({ ...f, remarks: e.target.value }))}
+                        placeholder="Optional note (e.g. Grade 8 Field Trip, Books Set)"
+                      />
+                    </div>
+
+                    {otherFeesForm.billing_mode === 'paid' && (
+                      <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', padding: '10px 12px', fontSize: '11px', color: '#7f1d1d', lineHeight: '1.45', marginTop: '6px' }}>
+                        {NO_REFUND_DISCLAIMER}
+                      </div>
+                    )}
                   </div>
-                  <div className="form-group">
-                    <label>Payment Date *</label>
-                    <input
-                      type="date"
-                      value={otherFeesForm.payment_date}
-                      onChange={e => setOtherFeesForm(f => ({ ...f, payment_date: e.target.value }))}
-                      required
-                    />
+                  <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                    {otherFeesForm.billing_mode === 'paid' && otherFeeTargets.length === 1 ? (
+                      <label style={{ fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#555', margin: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(otherFeesForm.openReceiptNow)}
+                          onChange={e => setOtherFeesForm(f => ({ ...f, openReceiptNow: e.target.checked }))}
+                        />
+                        <span>Print receipt right after confirming</span>
+                      </label>
+                    ) : (
+                      <span style={{ fontSize: '12px', color: '#6b7280' }}>
+                        {otherFeesForm.billing_mode === 'assess'
+                          ? 'Updates student assessment balance directly.'
+                          : `Logs ${otherFeeTargets.length} paid receipt(s).`}
+                      </span>
+                    )}
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button type="button" className="btn btn-secondary" onClick={() => setOtherFeesModalOpen(false)} disabled={savingOtherFees}>Cancel</button>
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={savingOtherFees || otherFeeTargets.length === 0}
+                        style={{ background: otherFeesForm.billing_mode === 'assess' ? '#8B0000' : '#b45309', borderColor: otherFeesForm.billing_mode === 'assess' ? '#8B0000' : '#b45309' }}
+                      >
+                        {savingOtherFees
+                          ? 'Processing...'
+                          : otherFeesForm.billing_mode === 'assess'
+                            ? `Add Fee to ${otherFeeTargets.length} Student(s)`
+                            : `Confirm Payment (${otherFeeTargets.length})`}
+                      </button>
+                    </div>
                   </div>
-                  <div className="form-group">
-                    <label>Payment Method</label>
+                </form>
+              ) : (
+                <div className="modal-body">
+                  {otherFeesError && (
+                    <div style={{ color: '#dc3545', background: '#f8d7da', padding: '10px 14px', borderRadius: '6px', marginBottom: '12px', fontSize: '13px' }}>
+                      {otherFeesError}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+                    <label style={{ fontSize: '13px', fontWeight: '600', margin: 0 }}>Filter Applied Fees by Scope:</label>
                     <select
-                      value={otherFeesForm.payment_method}
-                      onChange={e => setOtherFeesForm(f => ({ ...f, payment_method: e.target.value }))}
+                      className="filter-select"
+                      value={otherFeesLogFilter}
+                      onChange={e => setOtherFeesLogFilter(e.target.value)}
+                      style={{ minWidth: '240px' }}
                     >
-                      <option value="Cash">Cash</option>
-                      <option value="GCash">GCash</option>
-                      <option value="PayMaya">PayMaya</option>
-                      <option value="Bank Transfer">Bank Transfer (BDO/BPI)</option>
-                      <option value="Check">Check</option>
+                      <option value="">All Fee Scopes</option>
+                      <option value="for_all">For All Students Only</option>
+                      <option value="not_for_all">Not For All (Grade / Section / Student)</option>
+                      <option value="grade">By Grade Level</option>
+                      <option value="section">By Section</option>
+                      <option value="student">Individual Student</option>
                     </select>
                   </div>
-                  <div className="form-group">
-                    <label>Transaction / Ref Number</label>
-                    <input
-                      value={otherFeesForm.reference_number}
-                      maxLength={100}
-                      onChange={e => setOtherFeesForm(f => ({ ...f, reference_number: e.target.value }))}
-                      placeholder="Optional (e.g. GCash Ref #)"
-                    />
-                  </div>
-                  <div className="form-group" style={{ gridColumn: '1 / -1' }}>
-                    <label>Cashier Notes / Remarks</label>
-                    <input
-                      value={otherFeesForm.remarks}
-                      onChange={e => setOtherFeesForm(f => ({ ...f, remarks: e.target.value }))}
-                      placeholder="Optional note (e.g. Size M, Set of 5 Books, ID Lost)"
-                    />
-                  </div>
-                </div>
 
-                <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', padding: '10px 12px', fontSize: '11px', color: '#7f1d1d', lineHeight: '1.45', marginTop: '6px' }}>
-                  {NO_REFUND_DISCLAIMER}
+                  {reverseFeeTarget && (
+                    <div style={{ padding: '12px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', marginBottom: '12px' }}>
+                      <div style={{ fontWeight: '700', color: '#991b1b', fontSize: '13px', marginBottom: '4px' }}>
+                        Confirm Removing &ldquo;{reverseFeeTarget.fee_name}&rdquo;?
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#7f1d1d', marginBottom: '8px' }}>
+                        {reverseFeeTarget.billing_mode === 'assess'
+                          ? `This will subtract ${peso(reverseFeeTarget.total_amount)} from ${reverseFeeTarget.student_record_ids?.length || 0} student balance(s) and recalculate status.`
+                          : 'This removes the fee log tag only (void individual receipts from Payment History Ledger if needed).'}
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setReverseFeeTarget(null)} disabled={reversingFee}>Cancel</button>
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => handleConfirmReverseFee(reverseFeeTarget)} disabled={reversingFee}>
+                          {reversingFee ? 'Removing...' : 'Confirm Remove Fee'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {filteredLogCharges.length === 0 ? (
+                    <div style={{ padding: '24px', textAlign: 'center', color: '#6b7280', fontSize: '13px' }}>
+                      No additional fee entries recorded for S.Y. {effectiveSy?.year_label || 'Selected'} matching this filter.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '340px', overflowY: 'auto' }}>
+                      {filteredLogCharges.map(ch => (
+                        <div
+                          key={ch.id}
+                          style={{
+                            padding: '10px 12px',
+                            border: '1px solid #e5e7eb',
+                            borderRadius: '8px',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '10px',
+                            flexWrap: 'wrap',
+                            background: '#fff',
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontWeight: '700', fontSize: '13px', color: '#1f2937' }}>
+                              {ch.fee_name}{' '}
+                              <span style={{
+                                marginLeft: '6px',
+                                fontSize: '10.5px',
+                                padding: '2px 7px',
+                                borderRadius: '4px',
+                                background: ch.scope === 'all' ? '#e0f2fe' : '#f3e8ff',
+                                color: ch.scope === 'all' ? '#0369a1' : '#6d28d9',
+                              }}>
+                                {formatFeeScopeLabel(ch)}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '11.5px', color: '#4b5563', marginTop: '2px' }}>
+                              {peso(ch.total_amount)} per student &bull; {ch.student_record_ids?.length || 0} student(s) &bull;{' '}
+                              {ch.billing_mode === 'assess' ? 'Added to Balance' : 'Paid Receipt'}
+                            </div>
+                          </div>
+                          {!isReadOnlySy && (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => setReverseFeeTarget(ch)}
+                              disabled={reversingFee}
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-              <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <label style={{ fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#555', margin: 0 }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(otherFeesForm.openReceiptNow)}
-                    onChange={e => setOtherFeesForm(f => ({ ...f, openReceiptNow: e.target.checked }))}
-                  />
-                  <span>Print receipt right after confirming</span>
-                </label>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button type="button" className="btn btn-secondary" onClick={() => setOtherFeesModalOpen(false)}>Cancel</button>
-                  <button type="submit" className="btn btn-primary" disabled={savingOtherFees} style={{ background: '#b45309', borderColor: '#b45309' }}>
-                    {savingOtherFees ? 'Processing...' : 'Confirm Payment'}
-                  </button>
-                </div>
-              </div>
-            </form>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ── Button 3: Total Per Quarter / Quarterly Breakdown Modal ── */}
       {quarterlyModalOpen && (
@@ -2572,6 +3117,14 @@ export default function FinancePage() {
                     <td style={{ textAlign: 'right' }}>{peso(viewSOA.finance?.tuition)}</td>
                   </tr>
                   <tr><td>Miscellaneous &amp; Laboratory Fees</td><td style={{ textAlign: 'right' }}>{peso(viewSOA.finance?.misc)}</td></tr>
+                  {(viewSOA.finance?.feeCharges || []).filter(c => c.billing_mode === 'assess').map(ch => (
+                    <tr key={ch.id} style={{ color: '#0369a1', fontSize: '12px' }}>
+                      <td style={{ paddingLeft: '18px' }}>
+                        Included Added Fee: {ch.fee_name} ({formatFeeScopeLabel(ch)})
+                      </td>
+                      <td style={{ textAlign: 'right' }}>{peso(ch.total_amount)} (incl.)</td>
+                    </tr>
+                  ))}
                   {viewSOA.finance?.discount > 0 && (
                     viewSOA.finance?.discountBreakdown?.length > 0 ? (
                       viewSOA.finance.discountBreakdown.map((d, idx) => (

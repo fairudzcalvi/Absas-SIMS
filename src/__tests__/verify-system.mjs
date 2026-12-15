@@ -7,6 +7,12 @@ import {
   resolveAutoSiblingEligibility,
   calculateProratedGrantValue,
 } from '../utils/financeRules.js';
+import {
+  resolveTargetFeeAccounts,
+  matchesFeeScopeFilter,
+  formatFeeScopeLabel,
+  getStudentFeeChargesForSy,
+} from '../utils/schoolFeesRegistry.js';
 import { filterSubjectsForSy, isSubjectUsedInOtherSy, parseSubjectRegistry } from '../utils/subjectSyRegistry.js';
 import { getSchoolYearStartYear } from '../utils/formatters.js';
 import { formatStudentId } from '../utils/studentId.js';
@@ -385,6 +391,7 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'pages', 'TranscriptsPage.jsx'),
     path.join(rootDir, 'src', 'utils', 'assistanceRegistry.js'),
     path.join(rootDir, 'src', 'utils', 'financeRules.js'),
+    path.join(rootDir, 'src', 'utils', 'schoolFeesRegistry.js'),
     path.join(rootDir, 'src', 'utils', 'subjectSyRegistry.js'),
     path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
@@ -634,6 +641,44 @@ test('Search, Section, Role, and Clear Filters controls exist across key portal 
 
   const attCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherAttendancePage.jsx'), 'utf8');
   assert.ok(attCode.includes('statusFilter') && attCode.includes('displayedStudents'));
+});
+
+test('Finance Other School Fees supports All/Grade/Section/Student scoping and For-All vs Not-For-All filtering', () => {
+  const accounts = [
+    { student: { student_record_id: 1 }, gradeLevel: 8, sectionId: 'sec-8a', sectionName: 'Loyalty', inSelectedSy: true },
+    { student: { student_record_id: 2 }, gradeLevel: 8, sectionId: 'sec-8b', sectionName: 'Faith', inSelectedSy: true },
+    { student: { student_record_id: 3 }, gradeLevel: 9, sectionId: 'sec-9a', sectionName: 'Hope', inSelectedSy: true },
+    { student: { student_record_id: 4 }, gradeLevel: 9, sectionId: 'sec-9a', sectionName: 'Hope', inSelectedSy: false },
+  ];
+  const sections = [
+    { id: 'sec-8a', grade_level: 8, section_name: 'Loyalty' },
+    { id: 'sec-8b', grade_level: 8, section_name: 'Faith' },
+  ];
+
+  assert.equal(resolveTargetFeeAccounts({ accounts, scope: 'all' }).length, 3);
+  assert.equal(resolveTargetFeeAccounts({ accounts, scope: 'grade', gradeLevel: 8 }).length, 2);
+  assert.equal(resolveTargetFeeAccounts({ accounts, scope: 'section', sectionId: 'sec-8a', sections }).length, 1);
+  assert.equal(resolveTargetFeeAccounts({ accounts, scope: 'student', studentId: 3 }).length, 1);
+
+  const charges = [
+    { id: 'c1', scope: 'all', school_year_id: 'sy1', student_record_ids: [1, 2, 3], fee_name: 'Books' },
+    { id: 'c2', scope: 'grade', target_grade: 8, school_year_id: 'sy1', student_record_ids: [1, 2], fee_name: 'Lab' },
+    { id: 'c3', scope: 'student', school_year_id: 'sy2', student_record_ids: [1], fee_name: 'Old ID' },
+  ];
+
+  const stu1Charges = getStudentFeeChargesForSy(charges, 1, { id: 'sy1' });
+  const stu3Charges = getStudentFeeChargesForSy(charges, 3, { id: 'sy1' });
+  assert.equal(stu1Charges.length, 2);
+  assert.equal(matchesFeeScopeFilter(stu1Charges, 'for_all'), true);
+  assert.equal(matchesFeeScopeFilter(stu1Charges, 'not_for_all'), true);
+  assert.equal(matchesFeeScopeFilter(stu3Charges, 'for_all'), true);
+  assert.equal(matchesFeeScopeFilter(stu3Charges, 'not_for_all'), false);
+  assert.equal(matchesFeeScopeFilter([], 'none'), true);
+  assert.equal(formatFeeScopeLabel(charges[0]), 'For All Students');
+  assert.equal(formatFeeScopeLabel(charges[1]), 'Grade 8 Only');
+
+  const finCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'), 'utf8');
+  assert.ok(finCode.includes('feeScopeFilter') && finCode.includes('handleConfirmReverseFee'));
 });
 
 console.log('----------------------------------------------------');
