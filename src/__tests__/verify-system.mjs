@@ -29,6 +29,7 @@ import {
   sortSubjectsByNameAndGrade,
 } from '../utils/subjectSyRegistry.js';
 import { getSchoolYearStartYear } from '../utils/formatters.js';
+import { buildDynamicRoomOptions } from '../utils/scheduleDays.js';
 import { formatStudentId } from '../utils/studentId.js';
 import { formatFacultyId } from '../utils/facultyId.js';
 
@@ -409,6 +410,7 @@ test('Codebase check: strictly zero emojis in UI labels, notices, and tooltips a
     path.join(rootDir, 'src', 'utils', 'schoolFeesRegistry.js'),
     path.join(rootDir, 'src', 'utils', 'returningStudents.js'),
     path.join(rootDir, 'src', 'utils', 'subjectSyRegistry.js'),
+    path.join(rootDir, 'src', 'utils', 'scheduleDays.js'),
     path.join(rootDir, 'src', 'components', 'Sidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentSidebar.jsx'),
     path.join(rootDir, 'src', 'components', 'StudentLayout.jsx'),
@@ -808,6 +810,51 @@ test('Faculty subject picker scopes selection per grade so other grades of the s
 
   const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
   assert.ok(facCode.includes('isFacultySubjectEntrySelected') && facCode.includes('formatFacultySubjectLabel'));
+});
+
+test('Schedule Room picker builds dynamic options from sections & schedules with live conflict checks', () => {
+  const secs = [
+    { id: 's1', grade_level: 8, section_name: 'Vulturi', room_number: 'Room 201' },
+    { id: 's2', grade_level: 7, section_name: 'Faith', room_number: 'Room 101' },
+  ];
+  const scheds = [
+    { schedule_id: 10, subject: 'Science', day_of_week: 'Monday, Wednesday', time_start: '08:00', time_end: '09:00', room: 'Science Lab' },
+    { schedule_id: 11, subject: 'Homeroom', day_of_week: 'Monday', time_start: '08:00', time_end: '09:00', room: 'room 101' },
+    { schedule_id: 12, subject: 'PE Online', day_of_week: 'Monday', time_start: '08:00', time_end: '09:00', room: 'Online' },
+  ];
+
+  const opts = buildDynamicRoomOptions({
+    sections: secs,
+    schedules: scheds,
+    dayOfWeek: 'Monday',
+    timeStart: '08:30',
+    timeEnd: '09:30',
+    selectedSectionRoom: 'Room 201',
+  });
+
+  assert.equal(opts[0].value, 'Room 201', 'Selected section homeroom should be prioritized first');
+  assert.equal(opts[0].isHomeroomMatch, true);
+  assert.equal(opts[0].conflict, null);
+
+  const r101 = opts.find(o => o.value === 'Room 101');
+  assert.ok(r101?.conflict, 'Overlapping room booking must flag conflict');
+  assert.equal(r101.conflict.schedule_id, 11);
+
+  const onlineOpt = opts.find(o => o.value === 'Online');
+  assert.equal(onlineOpt?.conflict, null, 'Non-exclusive Online room must not conflict');
+
+  const excludingSelf = buildDynamicRoomOptions({
+    sections: secs,
+    schedules: scheds,
+    dayOfWeek: 'Monday',
+    timeStart: '08:30',
+    timeEnd: '09:30',
+    excludeScheduleId: 11,
+  });
+  assert.equal(excludingSelf.find(o => o.value === 'Room 101')?.conflict, null, 'Editing own schedule excludes self conflict');
+
+  const schCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SchedulesPage.jsx'), 'utf8');
+  assert.ok(schCode.includes('availableRooms') && schCode.includes('customRoomMode') && schCode.includes('+ Custom Room'));
 });
 
 console.log('----------------------------------------------------');
