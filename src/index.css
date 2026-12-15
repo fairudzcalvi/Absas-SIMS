@@ -273,6 +273,7 @@ button {
 .stat-icon {
   width: 60px;
   height: 60px;
+  flex-shrink: 0;
   background: linear-gradient(135deg, var(--maroon), #5a0000);
   border-radius: 12px;
   display: flex;
@@ -284,6 +285,7 @@ button {
 
 .stat-info {
   flex: 1;
+  min-width: 0;
 }
 
 .stat-number {

@@ -417,66 +417,78 @@ export default function StudentBalancePage() {
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => window.print()}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
-                  >
-                    <IcoPrint /> Print Account Summary
-                  </button>
                 </div>
               </div>
             )}
 
             {/* KPI Summary Cards */}
             <div className="stats-grid" style={{ marginBottom: '20px' }}>
-              <div className="stat-card">
-                <div className="stat-icon" style={{ background: '#fee2e2', color: '#8B0000' }}>
+              <div className="stat-card" style={{ padding: '20px', gap: '16px' }}>
+                <div className="stat-icon" style={{ width: '52px', height: '52px', flexShrink: 0 }}>
                   <IcoWallet />
                 </div>
-                <div className="stat-info">
-                  <div className="stat-number">{peso(ledger.netAssessment)}</div>
-                  <div className="stat-label">Net Assessment ({syLabel})</div>
+                <div className="stat-info" style={{ minWidth: 0 }}>
+                  <div className="stat-number" style={{ fontSize: '22px', lineHeight: '1.25' }}>{peso(ledger.netAssessment)}</div>
+                  <div className="stat-label" style={{ fontSize: '13px' }}>Net Assessment</div>
                 </div>
               </div>
 
-              <div className="stat-card">
-                <div className="stat-icon" style={{ background: '#dcfce7', color: '#15803d' }}>
+              <div className="stat-card green" style={{ padding: '20px', gap: '16px' }}>
+                <div className="stat-icon" style={{ width: '52px', height: '52px', flexShrink: 0 }}>
                   <IcoCheck />
                 </div>
-                <div className="stat-info">
-                  <div className="stat-number" style={{ color: '#15803d' }}>{peso(ledger.amountPaid)}</div>
-                  <div className="stat-label">Total Paid (Tuition &amp; Misc)</div>
+                <div className="stat-info" style={{ minWidth: 0 }}>
+                  <div className="stat-number" style={{ fontSize: '22px', lineHeight: '1.25', color: '#15803d' }}>{peso(ledger.amountPaid)}</div>
+                  <div className="stat-label" style={{ fontSize: '13px' }}>Tuition &amp; Misc Paid</div>
                 </div>
               </div>
 
-              <div className="stat-card">
-                <div className="stat-icon" style={{ background: ledger.balance > 0 ? '#fef3c7' : '#dcfce7', color: ledger.balance > 0 ? '#b45309' : '#15803d' }}>
+              <div
+                className={`stat-card ${ledger.balance > 0 ? 'gold' : 'green'}`}
+                style={{ padding: '20px', gap: '16px' }}
+              >
+                <div className="stat-icon" style={{ width: '52px', height: '52px', flexShrink: 0 }}>
                   <IcoSchedule />
                 </div>
-                <div className="stat-info">
-                  <div className="stat-number" style={{ color: ledger.balance > 0 ? '#8B0000' : '#15803d' }}>
+                <div className="stat-info" style={{ minWidth: 0 }}>
+                  <div className="stat-number" style={{ fontSize: '22px', lineHeight: '1.25', color: ledger.balance > 0 ? '#8B0000' : '#15803d' }}>
                     {peso(ledger.balance)}
                   </div>
-                  <div className="stat-label">Remaining Balance ({ledger.status})</div>
+                  <div className="stat-label" style={{ fontSize: '13px' }}>Remaining Balance</div>
                 </div>
               </div>
 
-              <div className="stat-card">
-                <div className="stat-icon" style={{ background: ledger.financialHold?.isOverdue ? '#fee2e2' : '#e0f2fe', color: ledger.financialHold?.isOverdue ? '#dc2626' : '#0369a1' }}>
+              <div
+                className={`stat-card ${ledger.financialHold?.isOverdue ? '' : 'blue'}`}
+                style={{
+                  padding: '20px',
+                  gap: '16px',
+                  ...(ledger.financialHold?.isOverdue ? { borderLeftColor: '#dc2626' } : {}),
+                }}
+              >
+                <div
+                  className="stat-icon"
+                  style={{
+                    width: '52px',
+                    height: '52px',
+                    flexShrink: 0,
+                    ...(ledger.financialHold?.isOverdue
+                      ? { background: 'linear-gradient(135deg, #dc2626, #991b1b)', color: '#ffffff' }
+                      : {}),
+                  }}
+                >
                   <IcoReceipt />
                 </div>
-                <div className="stat-info">
-                  <div className="stat-number" style={{ fontSize: '18px', color: ledger.financialHold?.isOverdue ? '#dc2626' : '#0369a1' }}>
-                    {ledger.financialHold?.isOverdue ? 'On Hold' : ledger.balance <= 0.005 ? 'Cleared' : peso(ledger.monthlyPlan.perMonth) + ' / mo'}
+                <div className="stat-info" style={{ minWidth: 0 }}>
+                  <div className="stat-number" style={{ fontSize: '22px', lineHeight: '1.25', color: ledger.financialHold?.isOverdue ? '#dc2626' : '#0369a1' }}>
+                    {ledger.financialHold?.isOverdue ? 'On Hold' : ledger.balance <= 0.005 ? 'Cleared' : `${peso(ledger.monthlyPlan.perMonth)}/mo`}
                   </div>
-                  <div className="stat-label">
+                  <div className="stat-label" style={{ fontSize: '13px' }}>
                     {ledger.financialHold?.isOverdue
                       ? 'Overdue Balance Hold'
                       : ledger.balance <= 0.005
                         ? 'Payment Clearance'
-                        : `Est. Installment (${ledger.remainingMonths} mos left)`}
+                        : `${ledger.remainingMonths} mos remaining`}
                   </div>
                 </div>
               </div>
@@ -485,13 +497,23 @@ export default function StudentBalancePage() {
             {/* Fee, Added Charges & Scholarship Breakdown */}
             <div className="card" style={{ marginBottom: '20px' }}>
               <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                <h2 className="card-title"><IcoWallet /> Fee &amp; Discount Breakdown — S.Y. {syLabel}</h2>
-                <span style={{ fontSize: '12px', color: '#555' }}>
-                  {ledger.snap?.gradeLevel
-                    ? formatGradeSection(ledger.snap.gradeLevel, ledger.snap.sectionName)
-                    : 'Enrolled Record'}
-                  {ledger.snap?.strandCode ? ` (${ledger.snap.strandCode})` : ''}
-                </span>
+                <div>
+                  <h2 className="card-title"><IcoWallet /> Fee &amp; Discount Breakdown — S.Y. {syLabel}</h2>
+                  <div style={{ fontSize: '12px', color: '#555', marginTop: '2px' }}>
+                    {ledger.snap?.gradeLevel
+                      ? formatGradeSection(ledger.snap.gradeLevel, ledger.snap.sectionName)
+                      : 'Enrolled Record'}
+                    {ledger.snap?.strandCode ? ` (${ledger.snap.strandCode})` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => window.print()}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <IcoPrint /> Print Account Summary
+                </button>
               </div>
 
               <div className="table-container">
