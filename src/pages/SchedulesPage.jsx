@@ -4,14 +4,11 @@ import { useAuth } from '../contexts/AuthContext';
 import { cleanSectionName, formatGradeSection } from '../utils/formatters';
 import {
   WEEKDAYS,
-  NON_EXCLUSIVE_ROOMS,
-  toMinutes,
   parseScheduleDays,
   scheduleIncludesDay,
   serializeScheduleDays,
   formatDaysShort,
   formatTime12h,
-  buildDynamicRoomOptions,
 } from '../utils/scheduleDays';
 import { fetchSubjectRegistry, filterSubjectsForSy } from '../utils/subjectSyRegistry';
 
@@ -163,6 +160,17 @@ function getTeacherKey(fac) {
   return (fac.email || fac.faculty_id || '').toLowerCase().trim();
 }
 
+/** Convert "HH:MM" / "8:00" / "13:30:00" to integer minutes since midnight for reliable sort & overlap checks. */
+function toMinutes(timeStr) {
+  if (!timeStr) return null;
+  const parts = String(timeStr).trim().split(':');
+  if (parts.length < 2) return null;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (Number.isNaN(h) || Number.isNaN(m)) return null;
+  return h * 60 + m;
+}
+
 /** Normalize DB "8:00:00" or "08:00" -> "08:00" for <input type="time">. */
 function toInputTime(timeStr) {
   if (!timeStr) return '';
@@ -233,7 +241,6 @@ export default function SchedulesPage() {
   const [editItem, setEditItem]           = useState(null);
   const [form, setForm]                   = useState(EMPTY_FORM);
   const [customSubjectMode, setCustomSubjectMode] = useState(false);
-  const [customRoomMode, setCustomRoomMode]       = useState(false);
   const [saving, setSaving]               = useState(false);
   const [formError, setFormError]         = useState('');
   const [deleteTarget, setDeleteTarget]   = useState(null);
@@ -380,28 +387,6 @@ export default function SchedulesPage() {
       });
   }, [allSchedules, currentSy, isHistoricalYear]);
 
-  /* Dynamic Room Options derived from active S.Y. Class Sections & Schedules (with live occupancy status) */
-  const selectedSectionObj = useMemo(() => {
-    if (!form.section_name) return null;
-    const normSec = cleanSectionName(form.section_name, form.grade_level).toLowerCase().trim();
-    return allSections.find(s =>
-      (!form.grade_level || Number(s.grade_level) === Number(form.grade_level)) &&
-      cleanSectionName(s.section_name, s.grade_level).toLowerCase().trim() === normSec
-    ) || null;
-  }, [allSections, form.grade_level, form.section_name]);
-
-  const availableRooms = useMemo(() => {
-    return buildDynamicRoomOptions({
-      sections: allSections,
-      schedules: sySchedules,
-      dayOfWeek: form.day_of_week,
-      timeStart: form.time_start,
-      timeEnd: form.time_end,
-      excludeScheduleId: editItem?.schedule_id ?? null,
-      selectedSectionRoom: selectedSectionObj?.room_number || '',
-    });
-  }, [allSections, sySchedules, form.day_of_week, form.time_start, form.time_end, editItem?.schedule_id, selectedSectionObj?.room_number]);
-
   /* Teachers eligible to show in selectors & unassigned list */
   const selectableTeachers = useMemo(() => {
     return teachers.filter(t =>
@@ -545,7 +530,6 @@ export default function SchedulesPage() {
       school_year: currentSy?.year_label || activeSy?.year_label || '2025-2026',
     });
     setCustomSubjectMode(false);
-    setCustomRoomMode(false);
     setFormError('');
     setModalOpen(true);
   }
@@ -572,12 +556,6 @@ export default function SchedulesPage() {
       s => s.subject_name.toLowerCase() === String(item.subject || '').toLowerCase()
     );
     setCustomSubjectMode(!existsInCatalog && Boolean(item.subject));
-    const roomTrimmed = String(item.room || '').trim().toLowerCase();
-    const existsInRoomCatalog =
-      !roomTrimmed ||
-      allSections.some(s => String(s.room_number || '').trim().toLowerCase() === roomTrimmed) ||
-      sySchedules.some(s => String(s.room || '').trim().toLowerCase() === roomTrimmed);
-    setCustomRoomMode(!existsInRoomCatalog);
     setFormError('');
     setModalOpen(true);
   }
@@ -650,7 +628,8 @@ export default function SchedulesPage() {
     const newDays = parseScheduleDays(normalizedDays);
     const normNewSec = cleanedSection.toLowerCase().trim();
     const rawRoomNorm = (form.room || '').trim().toLowerCase();
-    const newRoomNorm = NON_EXCLUSIVE_ROOMS.has(rawRoomNorm) ? '' : rawRoomNorm;
+    const SKIP_ROOMS = new Set(['', 'tba', 'none', 'n/a', '-', '—', 'online']);
+    const newRoomNorm = SKIP_ROOMS.has(rawRoomNorm) ? '' : rawRoomNorm;
 
     const conflict = (allExisting ?? []).find(s => {
       if (editItem && String(s.schedule_id) === String(editItem.schedule_id)) return false;
@@ -676,7 +655,7 @@ export default function SchedulesPage() {
           )
         );
       const sRoomNorm = String(s.room || '').trim().toLowerCase();
-      const sameRoom = Boolean(newRoomNorm) && !NON_EXCLUSIVE_ROOMS.has(sRoomNorm) && sRoomNorm === newRoomNorm;
+      const sameRoom = Boolean(newRoomNorm) && !SKIP_ROOMS.has(sRoomNorm) && sRoomNorm === newRoomNorm;
 
       return sameTeacher || sameSection || sameRoom;
     });
@@ -1402,9 +1381,6 @@ export default function SchedulesPage() {
                                 room: canAutoRoom ? (matchingSec?.room_number || '') : f.room,
                               };
                             });
-                            if (!form.room || (prevSec?.room_number && form.room === prevSec.room_number)) {
-                              setCustomRoomMode(false);
-                            }
                           }}
                         >
                           <option value="">— Select Section —</option>
@@ -1477,60 +1453,10 @@ export default function SchedulesPage() {
                     )}
                   </div>
 
-                  {/* Room (Dynamic from Class Sections & S.Y. Schedules + Custom Option) */}
+                  {/* Room */}
                   <div className="form-group">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                      <label style={{ margin: 0 }}>Room</label>
-                      <button
-                        type="button"
-                        onClick={() => setCustomRoomMode(prev => !prev)}
-                        style={{ background: 'none', border: 'none', color: '#8B0000', fontSize: '11px', cursor: 'pointer', textDecoration: 'underline' }}
-                      >
-                        {customRoomMode ? 'Choose from Rooms' : '+ Custom Room'}
-                      </button>
-                    </div>
-
-                    {customRoomMode ? (
-                      <input
-                        value={form.room}
-                        onChange={e => setForm(f => ({ ...f, room: e.target.value }))}
-                        placeholder="e.g. Room 101, Science Lab"
-                        autoFocus
-                      />
-                    ) : (() => {
-                      const roomTrimmed = String(form.room || '').trim();
-                      const matchedRoomOpt = availableRooms.find(
-                        r => r.value.toLowerCase() === roomTrimmed.toLowerCase()
-                      );
-                      const selectVal = matchedRoomOpt ? matchedRoomOpt.value : form.room;
-                      return (
-                        <select
-                          value={selectVal}
-                          onChange={e => {
-                            const val = e.target.value;
-                            if (val === '__custom__') {
-                              setCustomRoomMode(true);
-                              setForm(f => ({ ...f, room: '' }));
-                            } else {
-                              setForm(f => ({ ...f, room: val }));
-                            }
-                          }}
-                        >
-                          <option value="">
-                            {availableRooms.length > 0 ? '— Select Room —' : '— Select or + Custom Room —'}
-                          </option>
-                          {roomTrimmed && !matchedRoomOpt && (
-                            <option value={form.room}>{form.room}</option>
-                          )}
-                          {availableRooms.map(r => (
-                            <option key={r.value} value={r.value} disabled={Boolean(r.conflict)}>
-                              {r.label}
-                            </option>
-                          ))}
-                          <option value="__custom__">+ Enter Custom Room...</option>
-                        </select>
-                      );
-                    })()}
+                    <label>Room</label>
+                    <input value={form.room} onChange={e => setForm(f => ({ ...f, room: e.target.value }))} placeholder="e.g. Room 101" />
                   </div>
 
                   {/* Multi-Day Selector */}
