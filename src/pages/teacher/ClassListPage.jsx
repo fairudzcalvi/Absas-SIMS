@@ -1,9 +1,21 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
-import { cleanSectionName } from '../../utils/formatters';
-import { fetchTeacherSchedules, canTeacherEditStudent } from '../../utils/teacherRoster';
+import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
+import {
+  NO_ASSIGNED_CLASSES_MESSAGE,
+  resolveSchoolYearIdentity,
+  createLatestRequestTracker,
+  resolveTeacherAssignmentScope,
+  fetchScopedStudents,
+  getAuthorizedSectionsForFilter,
+  sanitizeTeacherSelection,
+  filterAuthorizedRoster,
+  isStudentAccessibleInRoster,
+  canTeacherEditStudent,
+  parseSectionFilterToken,
+} from '../../utils/teacherRoster';
 
-/* ── Icons ── */
+/* ── Icons (Strictly Zero Emojis) ── */
 function IcoStudents() {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -50,7 +62,7 @@ function IcoClose() {
   );
 }
 
-const GRADE_OPTIONS = Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: `Grade ${i + 1}` }));
+const PAGE_SIZE = 50;
 
 const GRADE_COLORS = {
   1: '#e74c3c', 2: '#e67e22', 3: '#f1c40f', 4: '#2ecc71',
@@ -62,160 +74,198 @@ const EMPTY_FORM = {
   student_id: '', lrn_id: '', first_name: '', last_name: '', middle_name: '',
   grade_level: '', section_name: '', gender: '', age: '', birthdate: '',
   contact_number: '', guardian_name: '', guardian_contact: '', status: 'Active',
+  photo_url: '',
 };
 
 export default function ClassListPage() {
-  const { supabase, profile, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
-  const currentSy = selectedSchoolYear || activeSchoolYear;
+  const { supabase, profile, selectedSchoolYear, isHistoricalYear } = useAuth();
+  const currentSy = selectedSchoolYear || null;
 
-  const [students, setStudents]     = useState([]);
-  const [teacherSchedules, setTeacherSchedules] = useState([]);
-  const [loading, setLoading]       = useState(true);
-  const [gradeFilter, setGrade]         = useState('');
-  const [sectionFilter, setSectionFilter] = useState('');
-  const [sectionsList, setSectionsList]   = useState([]);
-  const [genderFilter, setGender]       = useState('');
-  const [search, setSearch]             = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+  const [rosterState, setRosterState] = useState({
+    key: '',
+    scope: null,
+    students: [],
+    error: '',
+  });
 
-  const [modalOpen, setModalOpen]   = useState(false);
+  const [rawGradeFilter, setGrade]           = useState('');
+  const [rawSectionFilter, setSectionFilter] = useState('');
+  const [genderFilter, setGender]            = useState('');
+  const [search, setSearch]                  = useState('');
+  const [page, setPage]                      = useState(1);
+
+  const [modalOpen, setModalOpen]     = useState(false);
   const [viewStudent, setViewStudent] = useState(null);
   const [editStudent, setEditStudent] = useState(null);
-  const [form, setForm]             = useState(EMPTY_FORM);
-  const [saving, setSaving]         = useState(false);
-  const [formError, setFormError]   = useState('');
+  const [form, setForm]               = useState(EMPTY_FORM);
+  const [saving, setSaving]           = useState(false);
+  const [formError, setFormError]     = useState('');
 
+  const requestTrackerRef = useRef(createLatestRequestTracker());
+
+  const syInfo = resolveSchoolYearIdentity(currentSy);
+  const teacherKey =
+    profile?.faculty_record_id ?? profile?.faculty_id ?? profile?.email ?? '';
+  const contextKey =
+    supabase && teacherKey && syInfo.id
+      ? `${teacherKey}|${syInfo.id}|${isHistoricalYear ? '1' : '0'}|${reloadTick}`
+      : '';
+
+  // Resolve teacher's assignment scope and load strictly authorized students for the selected school year
   useEffect(() => {
-    async function loadSectionsAndSchedules() {
-      try {
-        let secQuery = supabase.from('sections').select('*').eq('status', 'Active').order('grade_level');
-        if (currentSy?.id) {
-          secQuery = secQuery.eq('school_year_id', currentSy.id);
-        }
-        const [{ data }, scheds] = await Promise.all([
-          secQuery,
-          profile ? fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear) : Promise.resolve([]),
-        ]);
-        setSectionsList(data ?? []);
-        setTeacherSchedules(scheds ?? []);
-      } catch (err) {
-        console.error('Error fetching sections:', err);
-      }
-    }
-    loadSectionsAndSchedules();
-  }, [supabase, profile, currentSy, isHistoricalYear]);
+    const tracker = requestTrackerRef.current;
+    const reqId = tracker.next();
 
-  const loadStudentsList = useCallback(async () => {
-    const excludedStatuses = ['archived', 'inactive', 'dropped', 'transferred', 'transferred out', 'graduated'];
-    const { data, error } = await supabase
-      .from('students')
-      .select('*')
-      .order('last_name');
-    if (error) {
-      console.error('Error loading class list:', error);
-      return [];
+    if (!contextKey) {
+      return () => {
+        tracker.invalidate();
+      };
     }
 
-    let list = data ?? [];
-    if (currentSy?.id) {
-      const [{ data: enrRows }, { data: sySecs }] = await Promise.all([
-        supabase
-          .from('enrollments')
-          .select('student_record_id, grade_level, section_id, enrollment_status, created_at')
-          .eq('school_year_id', currentSy.id)
-          .order('created_at', { ascending: false }),
-        supabase.from('sections').select('id, section_name, grade_level').eq('school_year_id', currentSy.id),
-      ]);
-      const secById = new Map((sySecs || []).map(sc => [String(sc.id), sc]));
-      const latestByStu = new Map();
-      for (const e of enrRows || []) {
-        if (!e.student_record_id || latestByStu.has(e.student_record_id)) continue;
-        latestByStu.set(e.student_record_id, e);
-      }
-      const excludedInSy = new Set();
-      const enrByStu = new Map();
-      for (const e of latestByStu.values()) {
-        if (['Dropped', 'Transferred Out'].includes(e.enrollment_status)) {
-          excludedInSy.add(e.student_record_id);
-        } else {
-          enrByStu.set(e.student_record_id, e);
-        }
+    async function loadAuthorizedRoster() {
+      const scope = await resolveTeacherAssignmentScope({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!scope.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          students: [],
+          error: scope.error || 'Failed to load assigned classes for the selected school year.',
+        });
+        return;
       }
 
-      if (isHistoricalYear) {
-        list = list
-          .filter(s => enrByStu.has(s.student_record_id))
-          .map(s => {
-            const e = enrByStu.get(s.student_record_id);
-            const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
-            return {
-              ...s,
-              grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
-              section_name: secObj?.section_name || '',
-            };
-          });
-      } else {
-        list = list
-          .filter(s => enrByStu.has(s.student_record_id) && !excludedInSy.has(s.student_record_id))
-          .map(s => {
-            const e = enrByStu.get(s.student_record_id);
-            const secObj = e.section_id ? secById.get(String(e.section_id)) : null;
-            return {
-              ...s,
-              grade_level: e.grade_level ?? secObj?.grade_level ?? s.grade_level,
-              section_name: secObj?.section_name || s.section_name,
-            };
-          });
+      if (!scope.isElevated && !scope.hasAnyAssignment) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          students: [],
+          error: '',
+        });
+        return;
       }
+
+      const rosterRes = await fetchScopedStudents({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+        assignmentScope: scope,
+        includeFullProfile: true,
+        returnResult: true,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!rosterRes.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          students: [],
+          error: rosterRes.error || 'Failed to load class roster from database.',
+        });
+        return;
+      }
+
+      setRosterState({
+        key: contextKey,
+        scope,
+        students: rosterRes.students,
+        error: '',
+      });
     }
 
-    list = list.filter(s => {
-      if (!isHistoricalYear && (s.is_archived || excludedStatuses.includes((s.status || 'Active').toLowerCase()))) {
-        return false;
-      }
-      if (gradeFilter && Number(s.grade_level) !== Number(gradeFilter)) return false;
-      if (genderFilter && s.gender !== genderFilter) return false;
-      if (sectionFilter) {
-        const cleanSec = s.section_name ? cleanSectionName(s.section_name, s.grade_level).toLowerCase().trim() : '';
-        if (cleanSec !== sectionFilter.toLowerCase().trim()) return false;
-      }
-      if (search.trim()) {
-        const q = search.trim().toLowerCase();
-        const hay = [s.first_name, s.middle_name, s.last_name, `${s.first_name || ''} ${s.last_name || ''}`, s.student_id, s.lrn_id]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+    loadAuthorizedRoster().catch(err => {
+      if (!tracker.isCurrent(reqId)) return;
+      setRosterState({
+        key: contextKey,
+        scope: null,
+        students: [],
+        error: err?.message || 'Unexpected error while loading class list.',
+      });
     });
 
-    return list;
-  }, [supabase, currentSy, isHistoricalYear, gradeFilter, sectionFilter, genderFilter, search]);
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, contextKey]);
 
-  const fetchStudents = useCallback(async () => {
-    setLoading(true);
-    const list = await loadStudentsList();
-    setStudents(list);
-    setLoading(false);
-  }, [loadStudentsList]);
+  // Synchronously invalidate previous teacher/S.Y. data on the very first render of a new contextKey
+  const isCurrentRoster = Boolean(contextKey) && rosterState.key === contextKey;
+  const assignmentScope = isCurrentRoster ? rosterState.scope : null;
+  const rosterStudents = useMemo(
+    () => (isCurrentRoster ? rosterState.students : []),
+    [isCurrentRoster, rosterState.students]
+  );
+  const loadError = isCurrentRoster ? rosterState.error : '';
+  const loading = !isCurrentRoster;
 
-  useEffect(() => {
-    let ignore = false;
-    async function load() {
-      setLoading(true);
-      const list = await loadStudentsList();
-      if (!ignore) {
-        setStudents(list);
-        setLoading(false);
-      }
-    }
-    load();
-    return () => { ignore = true; };
-  }, [loadStudentsList]);
+  // Derive sanitized dropdown selections immediately without stale cross-year carryover
+  const sanitizedSelection = useMemo(
+    () =>
+      sanitizeTeacherSelection({
+        assignmentScope,
+        gradeFilter: rawGradeFilter,
+        sectionFilter: rawSectionFilter,
+      }),
+    [assignmentScope, rawGradeFilter, rawSectionFilter]
+  );
+  const gradeFilter = sanitizedSelection.gradeFilter;
+  const sectionFilter = sanitizedSelection.sectionFilter;
+
+  const authorizedGradeOptions = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return assignmentScope.authorizedGradeLevels.map(g => ({
+      value: String(g),
+      label: `Grade ${g}`,
+    }));
+  }, [assignmentScope]);
+
+  const authorizedSectionOptions = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return getAuthorizedSectionsForFilter({ assignmentScope, gradeFilter });
+  }, [assignmentScope, gradeFilter]);
+
+  // All search and filter controls run strictly inside the already-authorized roster (zero DB hits per keystroke)
+  const filteredStudents = useMemo(
+    () =>
+      filterAuthorizedRoster(rosterStudents, {
+        gradeFilter,
+        sectionFilter,
+        genderFilter,
+        search,
+      }),
+    [rosterStudents, gradeFilter, sectionFilter, genderFilter, search]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(filteredStudents.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const paginatedStudents = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return filteredStudents.slice(start, start + PAGE_SIZE);
+  }, [filteredStudents, safePage]);
+
+  function openView(s) {
+    if (!isStudentAccessibleInRoster(rosterStudents, s)) return;
+    setViewStudent(s);
+  }
 
   function openEdit(s) {
     if (isHistoricalYear) {
       alert(`Archived School Year (${currentSy?.year_label}): Student records are read-only.`);
+      return;
+    }
+    if (
+      !isStudentAccessibleInRoster(rosterStudents, s) ||
+      !canTeacherEditStudent({ assignmentScope, student: s })
+    ) {
+      alert('You are only authorized to update students in your assigned or advised classes.');
       return;
     }
     setEditStudent(s);
@@ -286,7 +336,10 @@ export default function ClassListPage() {
       setFormError(`Cannot edit students while viewing archived S.Y. ${currentSy?.year_label}.`);
       return;
     }
-    if (!canTeacherEditStudent({ profile, teacherSchedules, sectionsList, student: editStudent })) {
+    if (
+      !isStudentAccessibleInRoster(rosterStudents, editStudent) ||
+      !canTeacherEditStudent({ assignmentScope, student: editStudent })
+    ) {
       setFormError('You are only authorized to update students in your advised sections or assigned classes.');
       return;
     }
@@ -309,32 +362,61 @@ export default function ClassListPage() {
     if (error) { setFormError(error.message); setSaving(false); return; }
     setSaving(false);
     setModalOpen(false);
-    fetchStudents();
+    setEditStudent(null);
+    setReloadTick(t => t + 1);
   }
 
   function exportCSV() {
+    if (filteredStudents.length === 0) return;
     const headers = ['Student ID', 'LRN', 'Name', 'Grade', 'Section', 'Gender', 'Age', 'Contact', 'Guardian', 'Status'];
-    const rows = students.map(s => [s.student_id, s.lrn_id, `${s.first_name} ${s.last_name}`, s.grade_level, s.section_name, s.gender, s.age, s.contact_number, s.guardian_name, s.status]);
+    const rows = filteredStudents.map(s => [
+      s.student_id,
+      s.lrn_id,
+      `${s.first_name} ${s.last_name}`,
+      s.grade_level,
+      s.section_name,
+      s.gender,
+      s.age,
+      s.contact_number,
+      s.guardian_name,
+      s.status,
+    ]);
     const csv = [headers, ...rows]
       .map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))
       .join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
-    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = 'class_list.csv'; a.click(); URL.revokeObjectURL(url);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `class_list_${currentSy?.year_label || 'roster'}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
-  const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+  const dateStr = new Date().toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
 
-  const availableSections = Array.from(
-    new Set([
-      ...sectionsList
-        .filter(sec => !gradeFilter || sec.grade_level === Number(gradeFilter))
-        .map(sec => cleanSectionName(sec.section_name, sec.grade_level)),
-      ...students
-        .filter(s => !gradeFilter || s.grade_level === Number(gradeFilter))
-        .map(s => s.section_name ? cleanSectionName(s.section_name, s.grade_level) : null)
-        .filter(Boolean),
-    ])
-  ).sort();
+  const hasFilters = Boolean(gradeFilter || sectionFilter || genderFilter || search.trim());
+  const noAssignedClasses =
+    !loading &&
+    !loadError &&
+    Boolean(assignmentScope?.ok) &&
+    !assignmentScope.isElevated &&
+    !assignmentScope.hasAnyAssignment;
+
+  const activeViewStudent = isStudentAccessibleInRoster(rosterStudents, viewStudent) ? viewStudent : null;
+  const activeEditStudent =
+    !isHistoricalYear &&
+    isStudentAccessibleInRoster(rosterStudents, editStudent) &&
+    canTeacherEditStudent({ assignmentScope, student: editStudent })
+      ? editStudent
+      : null;
 
   return (
     <>
@@ -347,8 +429,22 @@ export default function ClassListPage() {
         {/* Filters */}
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
-            <h2 className="card-title"><IcoFilter /> Filter Students</h2>
-            {(gradeFilter || sectionFilter || genderFilter || search.trim()) && (
+            <h2 className="card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <IcoFilter /> Filter Students
+              {currentSy && (
+                <span style={{
+                  fontSize: '12px',
+                  fontWeight: '600',
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: currentSy.is_active ? '#e6f7ed' : '#fff3cd',
+                  color: currentSy.is_active ? '#0f5132' : '#856404',
+                }}>
+                  S.Y. {currentSy.year_label} {currentSy.is_active ? '(Active)' : '(Archived)'}
+                </span>
+              )}
+            </h2>
+            {hasFilters && (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -357,6 +453,7 @@ export default function ClassListPage() {
                   setSectionFilter('');
                   setGender('');
                   setSearch('');
+                  setPage(1);
                 }}
               >
                 Clear Filters
@@ -366,23 +463,59 @@ export default function ClassListPage() {
           <div className="form-grid" style={{ alignItems: 'flex-end' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Grade Level</label>
-              <select className="filter-select" style={{ width: '100%' }} value={gradeFilter} onChange={e => { setGrade(e.target.value); setSectionFilter(''); }}>
-                <option value="">All Grades</option>
-                {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
-              </select>
-            </div>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label>Section</label>
-              <select className="filter-select" style={{ width: '100%' }} value={sectionFilter} onChange={e => setSectionFilter(e.target.value)}>
-                <option value="">All Sections</option>
-                {availableSections.map(s => (
-                  <option key={s} value={s}>{s}</option>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={gradeFilter}
+                disabled={authorizedGradeOptions.length === 0}
+                onChange={e => {
+                  setGrade(e.target.value);
+                  setSectionFilter('');
+                  setPage(1);
+                }}
+              >
+                <option value="">{assignmentScope?.isElevated ? 'All Grades' : 'My Assigned Grades'}</option>
+                {authorizedGradeOptions.map(g => (
+                  <option key={g.value} value={g.value}>{g.label}</option>
                 ))}
               </select>
             </div>
             <div className="form-group" style={{ marginBottom: 0 }}>
+              <label>Section</label>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={sectionFilter}
+                disabled={authorizedSectionOptions.length === 0}
+                onChange={e => {
+                  const val = e.target.value;
+                  const parsed = parseSectionFilterToken(val);
+                  if (!gradeFilter && parsed.grade) setGrade(parsed.grade);
+                  setSectionFilter(val);
+                  setPage(1);
+                }}
+              >
+                <option value="">{assignmentScope?.isElevated ? 'All Sections' : 'My Assigned Sections'}</option>
+                {authorizedSectionOptions.map(sec => {
+                  const displayName = cleanSectionName(sec.section_name, sec.grade_level);
+                  const token = `${sec.grade_level}::${displayName}`;
+                  const label = gradeFilter ? displayName : formatGradeSection(sec.grade_level, displayName);
+                  return (
+                    <option key={sec.id || token} value={token}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Gender</label>
-              <select className="filter-select" style={{ width: '100%' }} value={genderFilter} onChange={e => setGender(e.target.value)}>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={genderFilter}
+                onChange={e => { setGender(e.target.value); setPage(1); }}
+              >
                 <option value="">All Genders</option>
                 <option value="Male">Male</option>
                 <option value="Female">Female</option>
@@ -396,12 +529,12 @@ export default function ClassListPage() {
                   style={{ width: '100%', paddingRight: search ? '32px' : '10px' }}
                   placeholder="Name, LRN, or ID..."
                   value={search}
-                  onChange={e => setSearch(e.target.value)}
+                  onChange={e => { setSearch(e.target.value); setPage(1); }}
                 />
                 {search && (
                   <button
                     type="button"
-                    onClick={() => setSearch('')}
+                    onClick={() => { setSearch(''); setPage(1); }}
                     style={{
                       position: 'absolute',
                       right: '8px',
@@ -434,14 +567,30 @@ export default function ClassListPage() {
 
         {/* Table */}
         <div className="card">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
             <h2 className="card-title"><IcoStudents /> Class List Students</h2>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <button className="btn btn-secondary btn-sm" onClick={exportCSV}>
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+              {!loading && !loadError && (
+                <span style={{ fontSize: '13px', color: '#666', fontWeight: '600' }}>
+                  {filteredStudents.length} {filteredStudents.length === 1 ? 'student' : 'students'}
+                </span>
+              )}
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={exportCSV}
+                disabled={loading || filteredStudents.length === 0}
+              >
                 <IcoExport /> Export
               </button>
             </div>
           </div>
+
+          {loadError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+              Unable to load class list: {loadError}
+            </div>
+          )}
+
           <div className="table-container">
             <table className="data-table">
               <thead>
@@ -453,10 +602,20 @@ export default function ClassListPage() {
               </thead>
               <tbody>
                 {loading ? (
-                  <tr><td colSpan={8} className="empty-message">Loading...</td></tr>
-                ) : students.length === 0 ? (
-                  <tr><td colSpan={8} className="empty-message">No students found</td></tr>
-                ) : students.map(s => (
+                  <tr><td colSpan={8} className="empty-message">Loading students...</td></tr>
+                ) : loadError ? (
+                  <tr><td colSpan={8} className="empty-message">Class roster could not be loaded. Please try refreshing.</td></tr>
+                ) : noAssignedClasses ? (
+                  <tr><td colSpan={8} className="empty-message">{NO_ASSIGNED_CLASSES_MESSAGE}</td></tr>
+                ) : paginatedStudents.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="empty-message">
+                      {hasFilters
+                        ? 'No students found matching the selected filters.'
+                        : 'No enrolled students found in your assigned classes for the selected school year.'}
+                    </td>
+                  </tr>
+                ) : paginatedStudents.map(s => (
                   <tr key={s.student_record_id}>
                     <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
                     <td style={{ fontWeight: '600' }}>
@@ -474,7 +633,7 @@ export default function ClassListPage() {
                           flexShrink: 0,
                           fontSize: '10px',
                           fontWeight: 'bold',
-                          color: '#8B0000'
+                          color: '#8B0000',
                         }}>
                           {s.photo_url ? (
                             <img src={s.photo_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -510,8 +669,8 @@ export default function ClassListPage() {
                     <td>{s.contact_number ?? 'N/A'}</td>
                     <td>
                       <div style={{ display: 'flex', gap: '4px' }}>
-                        <button className="btn btn-secondary btn-sm" style={{ padding: '5px 8px' }} onClick={() => setViewStudent(s)} title="View"><IcoView /></button>
-                        {!isHistoricalYear && canTeacherEditStudent({ profile, teacherSchedules, sectionsList, student: s }) && (
+                        <button className="btn btn-secondary btn-sm" style={{ padding: '5px 8px' }} onClick={() => openView(s)} title="View"><IcoView /></button>
+                        {!isHistoricalYear && canTeacherEditStudent({ assignmentScope, student: s }) && (
                           <button className="btn btn-secondary btn-sm" style={{ padding: '5px 8px' }} onClick={() => openEdit(s)} title="Update Contact & Photo"><IcoEdit /></button>
                         )}
                       </div>
@@ -521,11 +680,38 @@ export default function ClassListPage() {
               </tbody>
             </table>
           </div>
+
+          {!loading && !loadError && totalPages > 1 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderTop: '1px solid #e2e8f0', fontSize: '13px' }}>
+              <span style={{ color: '#64748b' }}>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filteredStudents.length)} of {filteredStudents.length}
+              </span>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage(p => Math.max(1, p - 1))}
+                >
+                  Previous
+                </button>
+                <span style={{ fontWeight: '600' }}>Page {safePage} of {totalPages}</span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* View Modal */}
-      {viewStudent && (
+      {activeViewStudent && (
         <div className="modal active" onClick={e => { if (e.target === e.currentTarget) setViewStudent(null); }}>
           <div className="modal-content" style={{ maxWidth: '560px' }}>
             <div className="modal-header">
@@ -542,7 +728,7 @@ export default function ClassListPage() {
                 backgroundColor: '#fff8f6',
                 border: '1px solid #f2dede',
                 borderRadius: '8px',
-                marginBottom: '16px'
+                marginBottom: '16px',
               }}>
                 <div style={{
                   width: '64px',
@@ -554,14 +740,14 @@ export default function ClassListPage() {
                   alignItems: 'center',
                   justifyContent: 'center',
                   backgroundColor: '#fff',
-                  flexShrink: 0
+                  flexShrink: 0,
                 }}>
-                  {viewStudent.photo_url ? (
-                    <img src={viewStudent.photo_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  {activeViewStudent.photo_url ? (
+                    <img src={activeViewStudent.photo_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#8B0000', fontSize: '10px' }}>
                       <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" />
                       </svg>
                       <span>No Photo</span>
                     </div>
@@ -569,28 +755,28 @@ export default function ClassListPage() {
                 </div>
                 <div>
                   <h4 style={{ margin: '0 0 4px 0', color: '#8B0000', fontSize: '16px' }}>
-                    {viewStudent.first_name} {viewStudent.middle_name ? viewStudent.middle_name + ' ' : ''}{viewStudent.last_name}
+                    {activeViewStudent.first_name} {activeViewStudent.middle_name ? activeViewStudent.middle_name + ' ' : ''}{activeViewStudent.last_name}
                   </h4>
                   <div style={{ fontSize: '12px', color: '#555' }}>
-                    <strong>DepEd LRN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{viewStudent.lrn_id || 'Not assigned'}</span>
+                    <strong>DepEd LRN:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{activeViewStudent.lrn_id || 'Not assigned'}</span>
                   </div>
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 24px', fontSize: '14px' }}>
                 {[
-                  ['DepEd LRN', viewStudent.lrn_id || viewStudent.student_id || 'N/A'],
-                  ['Full Name', `${viewStudent.first_name} ${viewStudent.middle_name ? viewStudent.middle_name + ' ' : ''}${viewStudent.last_name}`],
-                  ['Grade Level', viewStudent.grade_level ? `Grade ${viewStudent.grade_level}` : '—'],
-                  ['Section', cleanSectionName(viewStudent.section_name, viewStudent.grade_level)],
-                  ['Gender', viewStudent.gender],
-                  ['Age', viewStudent.age],
-                  ['Birthdate', viewStudent.birthdate],
-                  ['Contact', viewStudent.contact_number],
-                  ['Email', viewStudent.email],
-                  ['Guardian', viewStudent.guardian_name],
-                  ['Guardian Contact', viewStudent.guardian_contact],
-                  ['Status', viewStudent.status],
+                  ['DepEd LRN', activeViewStudent.lrn_id || activeViewStudent.student_id || 'N/A'],
+                  ['Full Name', `${activeViewStudent.first_name} ${activeViewStudent.middle_name ? activeViewStudent.middle_name + ' ' : ''}${activeViewStudent.last_name}`],
+                  ['Grade Level', activeViewStudent.grade_level ? `Grade ${activeViewStudent.grade_level}` : '—'],
+                  ['Section', cleanSectionName(activeViewStudent.section_name, activeViewStudent.grade_level)],
+                  ['Gender', activeViewStudent.gender],
+                  ['Age', activeViewStudent.age],
+                  ['Birthdate', activeViewStudent.birthdate],
+                  ['Contact', activeViewStudent.contact_number],
+                  ['Email', activeViewStudent.email],
+                  ['Guardian', activeViewStudent.guardian_name],
+                  ['Guardian Contact', activeViewStudent.guardian_contact],
+                  ['Status', activeViewStudent.status],
                 ].map(([label, val]) => (
                   <div key={label}>
                     <span style={{ color: '#8B0000', fontWeight: '600' }}>{label}: </span>
@@ -607,11 +793,11 @@ export default function ClassListPage() {
       )}
 
       {/* Edit Modal */}
-      {modalOpen && (
+      {modalOpen && activeEditStudent && (
         <div className="modal active" onClick={e => { if (e.target === e.currentTarget) setModalOpen(false); }}>
           <div className="modal-content" style={{ maxWidth: '680px' }}>
             <div className="modal-header">
-              <h3 className="modal-title"><IcoEdit /> {editStudent ? 'Edit Student' : 'Add Student'}</h3>
+              <h3 className="modal-title"><IcoEdit /> Edit Student</h3>
               <button className="modal-close" onClick={() => setModalOpen(false)}><IcoClose /></button>
             </div>
             <form onSubmit={handleSave}>
@@ -646,7 +832,7 @@ export default function ClassListPage() {
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', color: '#8B0000', fontSize: '10px' }}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
-                          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+                          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" />
                         </svg>
                         <span>No Photo</span>
                       </div>

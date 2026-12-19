@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
+import { logDbError } from '../../lib/supabaseClient';
 import {
   DEPED_CURRICULUM,
   getCurriculumSubjects,
@@ -9,13 +10,26 @@ import {
 } from '../../utils/curriculum';
 import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
 import {
-  isLeadershipProfile,
-  fetchTeacherSchedules,
-  fetchSySections,
-  isAdviserForClass,
-  canTeacherEditStudent,
-  parseSectionFilterToken,
+  NO_ASSIGNED_CLASSES_MESSAGE,
+  resolveSchoolYearIdentity,
+  applySchoolYearFilter,
+  recordMatchesSchoolYear,
+  createLatestRequestTracker,
+  makeSectionKey,
+  resolveTeacherAssignmentScope,
   fetchScopedStudents,
+  fetchScopedGrades,
+  fetchScopedRecordedSubjects,
+  getTeacherGradeAccess,
+  canTeacherViewGrade,
+  canTeacherEditGrade,
+  computeSectionSubjectCompleteness,
+  getAuthorizedSubjectsForScope,
+  getAuthorizedSectionsForFilter,
+  sanitizeTeacherSelection,
+  filterAuthorizedRoster,
+  isStudentAccessibleInRoster,
+  parseSectionFilterToken,
 } from '../../utils/teacherRoster';
 import { fetchSubjectRegistry, filterSubjectsForSy } from '../../utils/subjectSyRegistry';
 
@@ -71,7 +85,6 @@ function IcoUserCheck() {
   );
 }
 
-const GRADE_OPTIONS  = Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: `Grade ${i + 1}` }));
 const QUARTER_LABELS = { '1Q': '1st Quarter', '2Q': '2nd Quarter', '3Q': '3rd Quarter', '4Q': '4th Quarter' };
 
 // DepEd Transmutation Table (Initial Grade -> Transmuted Grade)
@@ -154,53 +167,92 @@ function computeGradeRow(row, wwWeight, ptWeight, qaWeight) {
 const ALL_CURRICULUM_SUBJECTS = Array.from(new Set(Object.values(DEPED_CURRICULUM).flat()));
 
 export default function TeacherGradesPage() {
-  const { supabase, profile, activePolicy, academicPolicies, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
+  const { supabase, profile, activePolicy, academicPolicies, selectedSchoolYear, isHistoricalYear } = useAuth();
   const location = useLocation();
-  const currentSy = selectedSchoolYear || activeSchoolYear;
+  const currentSy = selectedSchoolYear || null;
 
-  const initialGrade = location.state?.presetGrade ? String(location.state.presetGrade) : '';
-  const initialSecClean = location.state?.presetSection
-    ? cleanSectionName(location.state.presetSection, location.state?.presetGrade)
-    : '';
+  const syInfo = resolveSchoolYearIdentity(currentSy);
+  const presetSyMatches =
+    !location.state?.presetSchoolYearId ||
+    !syInfo.id ||
+    String(location.state.presetSchoolYearId) === syInfo.id;
+
+  const initialGrade =
+    presetSyMatches && location.state?.presetGrade ? String(location.state.presetGrade) : '';
+  const initialSecClean =
+    presetSyMatches && location.state?.presetSection
+      ? cleanSectionName(location.state.presetSection, location.state?.presetGrade)
+      : '';
   const initialSecToken = initialSecClean
     ? (initialGrade ? `${initialGrade}::${initialSecClean}` : initialSecClean)
     : '';
 
-  const [gradeFilter, setGrade]           = useState(initialGrade);
-  const [subject, setSubject]             = useState(location.state?.presetSubject || '');
-  const [sectionFilter, setSectionFilter] = useState(initialSecToken);
-  const [search, setSearch]               = useState('');
-  const [quarter, setQuarter]             = useState('1Q');
+  const [rawGradeFilter, setGrade]           = useState(initialGrade);
+  const [rawSubject, setSubject]             = useState(presetSyMatches ? (location.state?.presetSubject || '') : '');
+  const [rawSectionFilter, setSectionFilter] = useState(initialSecToken);
+  const [search, setSearch]                  = useState('');
+  const [quarter, setQuarter]                = useState('1Q');
   const [availableQuarters, setAvailableQuarters] = useState([
     { key: '1Q', num: 1, label: '1st Quarter' },
     { key: '2Q', num: 2, label: '2nd Quarter' },
     { key: '3Q', num: 3, label: '3rd Quarter' },
     { key: '4Q', num: 4, label: '4th Quarter' },
   ]);
-  const [students, setStudents]           = useState([]);
-  const [gradeMap, setGradeMap]           = useState({}); // { student_record_id: { ...scores } }
-  const [summaryMap, setSummaryMap]       = useState({}); // { student_record_id: [ { subject, quarter_grade } ] } when !subject
-  const [loading, setLoading]             = useState(true);
-  const [saving, setSaving]               = useState(false);
-  const [saved, setSaved]                 = useState(false);
-  const [saveError, setSaveError]         = useState('');
-  const [subjects, setSubjects]           = useState(ALL_CURRICULUM_SUBJECTS);
-  const [availableSections, setAvailableSections] = useState([]);
-  const [teacherSchedules, setTeacherSchedules]   = useState([]);
-  const [customSubjectMode, setCustomSubjectMode] = useState(false);
-  const [gradingLocked, setGradingLocked] = useState(false);
-  const [assignedTeacherInfo, setAssignedTeacherInfo] = useState(null);
 
-  // Fetch configured quarters for the selected/active school year
+  const [rosterState, setRosterState] = useState({
+    key: '',
+    scope: null,
+    rosterContext: null,
+    students: [],
+    error: '',
+  });
+  const [catalogState, setCatalogState] = useState({
+    key: '',
+    dbSySubjects: [],
+    recordedSubjects: [],
+    recordedSubjectsBySectionKey: {},
+    recordedSubjectsByGrade: {},
+  });
+  const [gradesState, setGradesState] = useState({
+    key: '',
+    gradeMap: {},
+    summaryMap: {},
+    error: '',
+  });
+  const [assignedTeacherState, setAssignedTeacherState] = useState({
+    key: '',
+    name: null,
+  });
+
+  const [saving, setSaving]                       = useState(false);
+  const [saved, setSaved]                         = useState(false);
+  const [saveError, setSaveError]                 = useState('');
+  const [customSubjectMode, setCustomSubjectMode] = useState(false);
+  const [gradingLocked, setGradingLocked]         = useState(false);
+
+  const rosterTrackerRef          = useRef(createLatestRequestTracker());
+  const catalogTrackerRef         = useRef(createLatestRequestTracker());
+  const gradesTrackerRef          = useRef(createLatestRequestTracker());
+  const assignedTeacherTrackerRef = useRef(createLatestRequestTracker());
+
+  const teacherKey =
+    profile?.faculty_record_id ?? profile?.faculty_id ?? profile?.email ?? '';
+  const contextKey =
+    supabase && teacherKey && syInfo.id
+      ? `${teacherKey}|${syInfo.id}|${isHistoricalYear ? '1' : '0'}`
+      : '';
+
+  // Fetch configured quarters for the selected school year
   useEffect(() => {
     let ignore = false;
     async function loadQuarters() {
-      if (!currentSy?.id) return;
-      const { data: qData } = await supabase
+      if (!supabase || !syInfo.id) return;
+      const { data: qData, error: qErr } = await supabase
         .from('quarters')
         .select('*')
-        .eq('school_year_id', currentSy.id)
+        .eq('school_year_id', syInfo.id)
         .order('quarter_number', { ascending: true });
+      if (qErr) logDbError('TeacherGradesPage.loadQuarters', qErr);
 
       if (!ignore && qData && qData.length > 0) {
         const mapped = qData.map(q => ({
@@ -215,7 +267,7 @@ export default function TeacherGradesPage() {
     }
     loadQuarters();
     return () => { ignore = true; };
-  }, [supabase, currentSy]);
+  }, [supabase, syInfo.id]);
 
   // Check if grading is locked for the selected quarter and school year
   useEffect(() => {
@@ -227,201 +279,447 @@ export default function TeacherGradesPage() {
       }
 
       const qNum = parseInt(quarter?.replace('Q', ''), 10);
-      if (!qNum || !currentSy?.id) {
+      if (!qNum || !syInfo.id) {
         if (!ignore) setGradingLocked(false);
         return;
       }
 
-      const { data: qData } = await supabase
+      const { data: qData, error: qErr } = await supabase
         .from('quarters')
         .select('is_grading_open')
-        .eq('school_year_id', currentSy.id)
+        .eq('school_year_id', syInfo.id)
         .eq('quarter_number', qNum)
         .limit(1)
         .maybeSingle();
+      if (qErr) logDbError('TeacherGradesPage.checkGradingLock', qErr);
 
-      if (!ignore) setGradingLocked(qData ? !qData.is_grading_open : false);
+      if (!ignore) setGradingLocked(qErr ? true : (qData ? !qData.is_grading_open : false));
     }
     checkGradingLock();
     return () => { ignore = true; };
-  }, [supabase, quarter, currentSy, isHistoricalYear]);
+  }, [supabase, quarter, syInfo.id, isHistoricalYear]);
 
-  // Load subjects according to grade level curriculum + db subjects
+  // 1. Resolve teacher's assignment scope and strictly authorized student roster for selected S.Y.
   useEffect(() => {
-    let ignore = false;
-    async function loadSubjects() {
-      const gl = gradeFilter ? Number(gradeFilter) : null;
-      const baseList = gl ? getCurriculumSubjects(gl) : ALL_CURRICULUM_SUBJECTS;
+    const tracker = rosterTrackerRef.current;
+    const reqId = tracker.next();
 
-      const { data, error } = await supabase
+    if (!contextKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
+
+    async function loadScopeAndRoster() {
+      const scope = await resolveTeacherAssignmentScope({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!scope.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: scope.error || 'Failed to load assigned classes for the selected school year.',
+        });
+        return;
+      }
+
+      if (!scope.isElevated && !scope.hasAnyAssignment) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: '',
+        });
+        return;
+      }
+
+      const rosterRes = await fetchScopedStudents({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+        assignmentScope: scope,
+        returnResult: true,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!rosterRes.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: rosterRes.error || 'Failed to load authorized student roster.',
+        });
+        return;
+      }
+
+      setRosterState({
+        key: contextKey,
+        scope,
+        rosterContext: rosterRes.rosterContext,
+        students: rosterRes.students,
+        error: '',
+      });
+    }
+
+    loadScopeAndRoster().catch(err => {
+      if (!tracker.isCurrent(reqId)) return;
+      setRosterState({
+        key: contextKey,
+        scope: null,
+        rosterContext: null,
+        students: [],
+        error: err?.message || 'Unexpected error while loading grading roster.',
+      });
+    });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, contextKey]);
+
+  const isCurrentRoster = Boolean(contextKey) && rosterState.key === contextKey;
+  const assignmentScope = isCurrentRoster ? rosterState.scope : null;
+  const rosterContext = isCurrentRoster ? rosterState.rosterContext : null;
+  const rosterStudents = useMemo(
+    () => (isCurrentRoster ? rosterState.students : []),
+    [isCurrentRoster, rosterState.students]
+  );
+  const loadError = isCurrentRoster ? rosterState.error : '';
+  const rosterLoading = !isCurrentRoster;
+
+  const isElevated = Boolean(assignmentScope?.ok && assignmentScope.isElevated);
+  const activeCustomSubjectMode = isElevated && customSubjectMode;
+
+  // Student IDs belonging to advisory sections (or full authorized roster when elevated)
+  const advisoryOrElevatedStudentIds = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    if (assignmentScope.isElevated) {
+      return rosterStudents.map(s => s.student_record_id).filter(id => id != null);
+    }
+    if (assignmentScope.advisorySections.length === 0) return [];
+    return rosterStudents
+      .filter(s => {
+        const stuSecId = s.section_id != null ? String(s.section_id).trim() : '';
+        return Boolean(stuSecId) && assignmentScope.advisorySectionIds.has(stuSecId);
+      })
+      .map(s => s.student_record_id)
+      .filter(id => id != null);
+  }, [assignmentScope, rosterStudents]);
+
+  const advisoryOrElevatedIdsKey = useMemo(
+    () => advisoryOrElevatedStudentIds.join(','),
+    [advisoryOrElevatedStudentIds]
+  );
+
+  const needsAdvisoryOrElevatedCatalog = Boolean(
+    isCurrentRoster &&
+      assignmentScope?.ok &&
+      rosterContext &&
+      (assignmentScope.isElevated || assignmentScope.advisorySections.length > 0)
+  );
+  const catalogKey = needsAdvisoryOrElevatedCatalog
+    ? `${contextKey}|${advisoryOrElevatedIdsKey}`
+    : '';
+
+  // 2. Load S.Y. subject catalog + recorded subjects ONLY for advisers (their advisory students) or elevated profiles
+  // Regular subject-only teachers issue ZERO broad `subjects` or `grades.select('subject')` queries.
+  useEffect(() => {
+    const tracker = catalogTrackerRef.current;
+    const reqId = tracker.next();
+
+    if (!catalogKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
+
+    async function loadCatalogForAdvisoryOrElevated() {
+      const advisoryGrades = Array.from(
+        new Set(
+          assignmentScope.advisorySections
+            .map(sec => Number(sec.grade_level))
+            .filter(g => g >= 1 && g <= 12)
+        )
+      );
+
+      let subjQuery = supabase
         .from('subjects')
         .select('subject_id, subject_name, grade_level')
         .eq('status', 'Active');
+      if (!assignmentScope.isElevated && advisoryGrades.length > 0) {
+        subjQuery = subjQuery.in('grade_level', advisoryGrades);
+      }
 
-      const subReg = await fetchSubjectRegistry(supabase, data ?? []);
-      const sySubjRows = filterSubjectsForSy(data ?? [], subReg, currentSy);
-      const dbSubjects = (!error && sySubjRows)
-        ? sySubjRows.filter(s => !gl || !s.grade_level || s.grade_level === gl).map(s => s.subject_name)
-        : [];
+      const [subjRes, recRes] = await Promise.all([
+        subjQuery,
+        fetchScopedRecordedSubjects({
+          supabase,
+          profile,
+          currentSy,
+          isHistoricalYear,
+          assignmentScope,
+          rosterContext,
+          studentIds: advisoryOrElevatedStudentIds,
+        }),
+      ]);
+      if (!tracker.isCurrent(reqId)) return;
 
-      let prevSubjs = [];
-      if (gl) {
-        const scopedRoster = await fetchScopedStudents(supabase, { currentSy, isHistoricalYear, gradeLevel: gl });
-        const ids = (scopedRoster || [])
-          .map(s => s.student_record_id)
-          .filter(Boolean);
-        for (let i = 0; i < ids.length; i += 100) {
-          let gq = supabase
-            .from('grades')
-            .select('subject')
-            .in('student_record_id', ids.slice(i, i + 100));
-          if (currentSy?.id) {
-            gq = currentSy?.year_label
-              ? gq.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
-              : gq.eq('school_year_id', currentSy.id);
-          }
-          const { data: gradeSubjs } = await gq;
-          if (gradeSubjs) {
-            prevSubjs.push(...gradeSubjs.map(g => g.subject).filter(Boolean));
-          }
-        }
+      let sySubjRows = [];
+      if (subjRes.error) {
+        logDbError('TeacherGradesPage.loadCatalog(subjects)', subjRes.error);
       } else {
-        let gq = supabase.from('grades').select('subject');
-        if (currentSy?.id) {
-          gq = currentSy?.year_label
-            ? gq.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`)
-            : gq.eq('school_year_id', currentSy.id);
-        }
-        const { data: gradeSubjs } = await gq;
-        prevSubjs = gradeSubjs ? gradeSubjs.map(g => g.subject).filter(Boolean) : [];
+        const subReg = await fetchSubjectRegistry(supabase, subjRes.data ?? []);
+        if (!tracker.isCurrent(reqId)) return;
+        sySubjRows = filterSubjectsForSy(subjRes.data ?? [], subReg, currentSy);
       }
 
-      if (ignore) return;
-      const unique = [...new Set([...baseList, ...dbSubjects, ...prevSubjs])];
-      setSubjects(gl ? sortSubjectsByCurriculum(unique, gl) : unique.sort((a, b) => a.localeCompare(b)));
-    }
-    loadSubjects();
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, currentSy, isHistoricalYear]);
-
-  const isLeadership = useMemo(() => isLeadershipProfile(profile), [profile]);
-
-  // Load teacher's personal schedules
-  useEffect(() => {
-    let ignore = false;
-    fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear)
-      .then(mySch => {
-        if (!ignore) setTeacherSchedules(mySch);
-      })
-      .catch(() => {
-        if (!ignore) setTeacherSchedules([]);
+      setCatalogState({
+        key: catalogKey,
+        dbSySubjects: sySubjRows,
+        recordedSubjects: recRes.ok ? recRes.subjects : [],
+        recordedSubjectsBySectionKey: recRes.ok ? recRes.subjectsBySectionKey : {},
+        recordedSubjectsByGrade: recRes.ok ? recRes.subjectsByGrade : {},
       });
-    return () => { ignore = true; };
-  }, [supabase, profile, currentSy, isHistoricalYear]);
-
-  // Load active sections (for selected grade, or all active sections across grades)
-  useEffect(() => {
-    let ignore = false;
-    fetchSySections(supabase, currentSy, gradeFilter)
-      .then(secs => {
-        if (!ignore) setAvailableSections(secs);
-      })
-      .catch(() => {
-        if (!ignore) setAvailableSections([]);
-      });
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, currentSy]);
-
-  const { section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
-
-  const isAdvisoryForSection = useMemo(() => {
-    if (!gradeFilter || !activeSecLabel) return false;
-    return isAdviserForClass(profile, availableSections, gradeFilter, activeSecLabel);
-  }, [profile, availableSections, gradeFilter, activeSecLabel]);
-
-  // Look up officially assigned teacher when a grade/section/subject read-only view is selected
-  useEffect(() => {
-    let ignore = false;
-    async function checkAssignedTeacher() {
-      if (!gradeFilter || !subject || !activeSecLabel) {
-        if (!ignore) setAssignedTeacherInfo(null);
-        return;
-      }
-      const gl = Number(gradeFilter);
-      let q = supabase
-        .from('schedules')
-        .select('teacher, teacher_name, faculty_id, section_name, subject')
-        .eq('grade_level', gl)
-        .ilike('subject', subject.trim());
-
-      if (currentSy?.id) {
-        q = q.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`);
-      }
-
-      const { data } = await q;
-      if (ignore) return;
-      if (data && data.length > 0) {
-        const secLower = cleanSectionName(activeSecLabel, gl).toLowerCase().trim();
-        const match = data.find(s => {
-          if (!s.section_name) return true;
-          return cleanSectionName(s.section_name, gl).toLowerCase().trim() === secLower;
-        });
-        setAssignedTeacherInfo(match ? (match.teacher_name || match.teacher || match.faculty_id || 'Another Faculty Member') : null);
-      } else {
-        setAssignedTeacherInfo(null);
-      }
     }
-    checkAssignedTeacher();
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, subject, activeSecLabel, currentSy]);
 
-  // Load students immediately (even when gradeFilter or subject is empty!) + load grades for selected quarter
-  useEffect(() => {
-    let ignore = false;
-    async function loadRosterAndGrades() {
-      const studs = await fetchScopedStudents({
-        supabase,
-        currentSy,
-        isHistoricalYear,
+    loadCatalogForAdvisoryOrElevated().catch(err => {
+      logDbError('TeacherGradesPage.loadCatalog(catch)', err);
+      if (!tracker.isCurrent(reqId)) return;
+      setCatalogState({
+        key: catalogKey,
+        dbSySubjects: [],
+        recordedSubjects: [],
+        recordedSubjectsBySectionKey: {},
+        recordedSubjectsByGrade: {},
+      });
+    });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, isHistoricalYear, assignmentScope, rosterContext, advisoryOrElevatedStudentIds, currentSy, catalogKey]);
+
+  const isCurrentCatalog = !needsAdvisoryOrElevatedCatalog || catalogState.key === catalogKey;
+  const dbSySubjects = useMemo(
+    () => (needsAdvisoryOrElevatedCatalog && catalogState.key === catalogKey ? catalogState.dbSySubjects : []),
+    [needsAdvisoryOrElevatedCatalog, catalogState.key, catalogState.dbSySubjects, catalogKey]
+  );
+  const recordedSubjects = useMemo(
+    () => (needsAdvisoryOrElevatedCatalog && catalogState.key === catalogKey ? catalogState.recordedSubjects : []),
+    [needsAdvisoryOrElevatedCatalog, catalogState.key, catalogState.recordedSubjects, catalogKey]
+  );
+  const recordedSubjectsBySectionKey = useMemo(
+    () =>
+      needsAdvisoryOrElevatedCatalog && catalogState.key === catalogKey
+        ? catalogState.recordedSubjectsBySectionKey
+        : {},
+    [needsAdvisoryOrElevatedCatalog, catalogState.key, catalogState.recordedSubjectsBySectionKey, catalogKey]
+  );
+  const recordedSubjectsByGrade = useMemo(
+    () =>
+      needsAdvisoryOrElevatedCatalog && catalogState.key === catalogKey
+        ? catalogState.recordedSubjectsByGrade
+        : {},
+    [needsAdvisoryOrElevatedCatalog, catalogState.key, catalogState.recordedSubjectsByGrade, catalogKey]
+  );
+
+  // First sanitize Grade + Section synchronously against assignmentScope
+  const sanitizedClassFilter = useMemo(
+    () =>
+      sanitizeTeacherSelection({
+        assignmentScope,
+        gradeFilter: rawGradeFilter,
+        sectionFilter: rawSectionFilter,
+      }),
+    [assignmentScope, rawGradeFilter, rawSectionFilter]
+  );
+  const gradeFilter = sanitizedClassFilter.gradeFilter;
+  const sectionFilter = sanitizedClassFilter.sectionFilter;
+
+  const { grade: tokenGrade, section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
+  const effectiveGradeNum = gradeFilter ? Number(gradeFilter) : tokenGrade ? Number(tokenGrade) : null;
+
+  // Catalog subjects for advisory grades or elevated users
+  const advisoryCatalogSubjects = useMemo(() => {
+    if (!assignmentScope?.ok || assignmentScope.advisorySections.length === 0) return [];
+    const targetGrades = effectiveGradeNum
+      ? [effectiveGradeNum]
+      : Array.from(new Set(assignmentScope.advisorySections.map(s => Number(s.grade_level)).filter(Boolean)));
+    const curr = targetGrades.flatMap(g => getCurriculumSubjects(g));
+    const dbNames = dbSySubjects
+      .filter(s => !s.grade_level || targetGrades.includes(Number(s.grade_level)))
+      .map(s => s.subject_name);
+    return Array.from(new Set([...curr, ...dbNames].filter(Boolean)));
+  }, [assignmentScope, effectiveGradeNum, dbSySubjects]);
+
+  const elevatedCatalogSubjects = useMemo(() => {
+    if (!assignmentScope?.ok || !assignmentScope.isElevated) return [];
+    const curr = effectiveGradeNum ? getCurriculumSubjects(effectiveGradeNum) : ALL_CURRICULUM_SUBJECTS;
+    const dbNames = dbSySubjects
+      .filter(s => !effectiveGradeNum || !s.grade_level || Number(s.grade_level) === effectiveGradeNum)
+      .map(s => s.subject_name);
+    return Array.from(new Set([...curr, ...dbNames].filter(Boolean)));
+  }, [assignmentScope, effectiveGradeNum, dbSySubjects]);
+
+  // Authorized subjects preserving exact (section, subject) pairing and per-section advisory recorded subjects
+  const visibleSubjects = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    const raw = getAuthorizedSubjectsForScope({
+      assignmentScope,
+      gradeFilter,
+      sectionFilter,
+      advisoryCatalogSubjects,
+      recordedAuthorizedSubjects: recordedSubjects,
+      recordedSubjectsBySectionKey,
+      recordedSubjectsByGrade,
+      elevatedCatalogSubjects,
+    });
+    return effectiveGradeNum
+      ? sortSubjectsByCurriculum(raw, effectiveGradeNum)
+      : [...raw].sort((a, b) => a.localeCompare(b));
+  }, [
+    assignmentScope,
+    gradeFilter,
+    sectionFilter,
+    advisoryCatalogSubjects,
+    recordedSubjects,
+    recordedSubjectsBySectionKey,
+    recordedSubjectsByGrade,
+    elevatedCatalogSubjects,
+    effectiveGradeNum,
+  ]);
+
+  // Sanitize subject synchronously once catalog (if needed) is ready
+  const sanitizedFullSelection = useMemo(
+    () =>
+      sanitizeTeacherSelection({
+        assignmentScope,
         gradeFilter,
         sectionFilter,
-        search,
-      });
+        subject: rawSubject,
+        allowedSubjects: isCurrentCatalog && !activeCustomSubjectMode ? visibleSubjects : null,
+      }),
+    [assignmentScope, gradeFilter, sectionFilter, rawSubject, isCurrentCatalog, activeCustomSubjectMode, visibleSubjects]
+  );
+  const subject = sanitizedFullSelection.subject;
 
-      const ids = studs.map(s => s.student_record_id).filter(Boolean);
-      const map = {};
-      const summaries = {};
+  const teacherSchedules = useMemo(
+    () => (assignmentScope?.ok ? assignmentScope.teacherSchedules : []),
+    [assignmentScope]
+  );
 
-      if (ids.length > 0 && quarter) {
-        let gQuery = supabase
-          .from('grades')
-          .select('grade_id, student_record_id, subject, written_works, performance_tasks, quarterly_assessment, participation, quarter_grade, remarks, school_year, school_year_id')
-          .eq('quarter', quarter)
-          .in('student_record_id', ids);
+  const authorizedGradeOptions = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return assignmentScope.authorizedGradeLevels.map(g => ({
+      value: String(g),
+      label: `Grade ${g}`,
+    }));
+  }, [assignmentScope]);
+
+  // Sections strictly scoped to teacher's assignments & selected subject (no cross-section Cartesian product)
+  const visibleSections = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return getAuthorizedSectionsForFilter({
+      assignmentScope,
+      gradeFilter,
+      subject: activeCustomSubjectMode ? '' : subject,
+    });
+  }, [assignmentScope, gradeFilter, subject, activeCustomSubjectMode]);
+
+  // Students authorized for the current Grade + Section + Subject filter (EXCLUDING search so typing never refetches DB)
+  const gradesScopeStudents = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    const byClass = filterAuthorizedRoster(rosterStudents, {
+      gradeFilter,
+      sectionFilter,
+    });
+    return byClass.filter(s =>
+      canTeacherViewGrade({
+        assignmentScope,
+        student: s,
+        subject: subject || null,
+      })
+    );
+  }, [assignmentScope, rosterStudents, gradeFilter, sectionFilter, subject]);
+
+  const gradesScopeStudentIds = useMemo(
+    () => gradesScopeStudents.map(s => s.student_record_id).filter(id => id != null),
+    [gradesScopeStudents]
+  );
+  const gradesScopeStudentIdsKey = useMemo(
+    () => gradesScopeStudentIds.join(','),
+    [gradesScopeStudentIds]
+  );
+
+  const shouldLoadGrades = Boolean(
+    contextKey &&
+      isCurrentRoster &&
+      assignmentScope?.ok &&
+      rosterContext &&
+      quarter &&
+      gradesScopeStudentIds.length > 0
+  );
+  const gradesKey = shouldLoadGrades
+    ? `${contextKey}|${quarter}|${subject}|${gradesScopeStudentIdsKey}`
+    : '';
+
+  // 3. Fetch grades strictly for authorized visible student IDs, selected quarter, optional subject, and selected S.Y.
+  useEffect(() => {
+    const tracker = gradesTrackerRef.current;
+    const reqId = tracker.next();
+
+    if (!gradesKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
+
+    fetchScopedGrades({
+      supabase,
+      profile,
+      currentSy,
+      isHistoricalYear,
+      assignmentScope,
+      rosterContext,
+      studentIds: gradesScopeStudentIds,
+      quarter,
+      subject,
+    })
+      .then(res => {
+        if (!tracker.isCurrent(reqId)) return;
+        if (!res.ok) {
+          setGradesState({
+            key: gradesKey,
+            gradeMap: {},
+            summaryMap: {},
+            error: res.error?.message || 'Failed to load grades from database.',
+          });
+          return;
+        }
+
+        const existing = res.data ?? [];
+        const map = {};
+        const summaries = {};
 
         if (subject) {
-          gQuery = gQuery.eq('subject', subject);
-        }
-
-        if (currentSy?.id && currentSy?.year_label) {
-          gQuery = gQuery.or(`school_year_id.eq.${currentSy.id},school_year.eq.${currentSy.year_label}`);
-        } else if (currentSy?.id) {
-          gQuery = gQuery.eq('school_year_id', currentSy.id);
-        } else if (currentSy?.year_label) {
-          gQuery = gQuery.eq('school_year', currentSy.year_label);
-        }
-
-        const { data: gData, error: gradesError } = await gQuery;
-        if (gradesError) {
-          console.error('Error loading grades:', gradesError);
-        }
-        const existing = gData ?? [];
-
-        if (subject) {
-          const stuById = new Map(studs.map(s => [s.student_record_id, s]));
-          existing.forEach(g => {
+          const stuById = new Map(gradesScopeStudents.map(s => [s.student_record_id, s]));
+          for (const g of existing) {
             const stu = stuById.get(g.student_record_id);
-            const gl = stu?.grade_level || gradeFilter;
+            if (!stu) continue;
+            if (!canTeacherViewGrade({ assignmentScope, student: stu, subject: g.subject || subject })) {
+              continue;
+            }
+            const gl = stu.grade_level || gradeFilter;
             const { wwWeight, ptWeight, qaWeight } = getDepEdSubjectWeights(gl, subject, activePolicy, academicPolicies);
             const computed = computeGradeRow(g, wwWeight, ptWeight, qaWeight);
             map[g.student_record_id] = {
@@ -429,8 +727,8 @@ export default function TeacherGradesPage() {
               initial_grade: computed.initial_grade,
               quarter_grade: g.quarter_grade ?? computed.quarter_grade,
             };
-          });
-          studs.forEach(s => {
+          }
+          for (const s of gradesScopeStudents) {
             if (!map[s.student_record_id]) {
               map[s.student_record_id] = {
                 written_works: '',
@@ -442,54 +740,222 @@ export default function TeacherGradesPage() {
                 remarks: '',
               };
             }
-          });
+          }
         } else {
-          existing.forEach(g => {
+          const stuById = new Map(gradesScopeStudents.map(s => [s.student_record_id, s]));
+          for (const g of existing) {
+            const stu = stuById.get(g.student_record_id);
+            if (!stu) continue;
+            if (!canTeacherViewGrade({ assignmentScope, student: stu, subject: g.subject })) {
+              continue;
+            }
             if (!summaries[g.student_record_id]) summaries[g.student_record_id] = [];
             summaries[g.student_record_id].push({
               subject: g.subject,
               quarter_grade: g.quarter_grade,
             });
-          });
+          }
         }
-      }
 
-      if (!ignore) {
-        setStudents(studs);
-        setGradeMap(map);
-        setSummaryMap(summaries);
-        setSaveError('');
-        setLoading(false);
-      }
+        setGradesState({
+          key: gradesKey,
+          gradeMap: map,
+          summaryMap: summaries,
+          error: '',
+        });
+      })
+      .catch(err => {
+        logDbError('TeacherGradesPage.loadScopedGrades(catch)', err);
+        if (!tracker.isCurrent(reqId)) return;
+        setGradesState({
+          key: gradesKey,
+          gradeMap: {},
+          summaryMap: {},
+          error: err?.message || 'Failed to load grades from database.',
+        });
+      });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [
+    supabase,
+    profile,
+    isHistoricalYear,
+    assignmentScope,
+    rosterContext,
+    gradesScopeStudents,
+    gradesScopeStudentIds,
+    currentSy,
+    quarter,
+    subject,
+    gradeFilter,
+    activePolicy,
+    academicPolicies,
+    gradesKey,
+  ]);
+
+  const isCurrentGrades = Boolean(gradesKey) && gradesState.key === gradesKey;
+  const gradeMap = useMemo(
+    () => (isCurrentGrades ? gradesState.gradeMap : {}),
+    [isCurrentGrades, gradesState.gradeMap]
+  );
+  const summaryMap = useMemo(
+    () => (isCurrentGrades ? gradesState.summaryMap : {}),
+    [isCurrentGrades, gradesState.summaryMap]
+  );
+  const gradesError = isCurrentGrades ? gradesState.error : '';
+  const gradesLoading = shouldLoadGrades && !isCurrentGrades;
+
+  // Apply search purely in-memory over the already-authorized class students (zero DB calls per keystroke)
+  const visibleStudents = useMemo(
+    () => filterAuthorizedRoster(gradesScopeStudents, { search }),
+    [gradesScopeStudents, search]
+  );
+
+  // Overview summary map (already strictly authorized)
+  const visibleSummaryMap = useMemo(() => {
+    const filtered = {};
+    for (const s of visibleStudents) {
+      filtered[s.student_record_id] = summaryMap[s.student_record_id] ?? [];
     }
+    return filtered;
+  }, [visibleStudents, summaryMap]);
 
-    loadRosterAndGrades().catch(() => {
-      if (!ignore) setLoading(false);
-    });
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, subject, quarter, sectionFilter, search, currentSy, isHistoricalYear, activePolicy, academicPolicies]);
-
-  const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
-
+  // Edit authorization: strictly taught (matching schedules row) OR active Coverage Authorization / Administrator — NEVER advisory-only
   const authorizedStudentIds = useMemo(() => {
     const allowed = new Set();
-    if (!subject) return allowed;
-    for (const s of students) {
-      if (canTeacherEditStudent({
-        profile,
-        teacherSchedules,
-        sectionsList: availableSections,
-        student: s,
-        requireSubject: subject,
-      })) {
+    if (!subject || !assignmentScope?.ok) return allowed;
+    for (const s of visibleStudents) {
+      if (canTeacherEditGrade({ assignmentScope, student: s, subject })) {
         allowed.add(s.student_record_id);
       }
     }
     return allowed;
-  }, [students, subject, profile, teacherSchedules, availableSections]);
+  }, [visibleStudents, subject, assignmentScope]);
+
+  const advisoryOnlyStudentIds = useMemo(() => {
+    const advOnly = new Set();
+    if (!subject || !assignmentScope?.ok) return advOnly;
+    for (const s of visibleStudents) {
+      if (getTeacherGradeAccess({ assignmentScope, student: s, subject }) === 'view_advisory') {
+        advOnly.add(s.student_record_id);
+      }
+    }
+    return advOnly;
+  }, [visibleStudents, subject, assignmentScope]);
+
+  const isAdvisoryForSection = useMemo(() => {
+    if (!assignmentScope?.ok || !effectiveGradeNum || !activeSecLabel) return false;
+    const key = makeSectionKey(effectiveGradeNum, activeSecLabel);
+    return Boolean(key) && assignmentScope.advisorySectionKeys.has(key);
+  }, [assignmentScope, effectiveGradeNum, activeSecLabel]);
 
   const authorizedCount = authorizedStudentIds.size;
-  const isAuthorizedToGrade = Boolean(subject && authorizedCount > 0);
+  const isAuthorizedToGrade = Boolean(subject && authorizedCount > 0 && !loadError && !gradesError);
+  const isAdvisoryViewOnly = Boolean(subject && !isAuthorizedToGrade && advisoryOnlyStudentIds.size > 0);
+
+  const assignedTeacherKey =
+    isAdvisoryViewOnly && effectiveGradeNum && subject && activeSecLabel && syInfo.id
+      ? `${syInfo.id}|${effectiveGradeNum}|${activeSecLabel}|${subject}`
+      : '';
+
+  // Look up officially assigned subject teacher ONLY when viewing an advisory read-only subject
+  useEffect(() => {
+    const tracker = assignedTeacherTrackerRef.current;
+    const reqId = tracker.next();
+
+    if (!assignedTeacherKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
+
+    async function checkAssignedTeacher() {
+      let q = supabase
+        .from('schedules')
+        .select('teacher, teacher_name, faculty_id, section_id, section_name, subject, school_year_id, school_year')
+        .eq('grade_level', effectiveGradeNum)
+        .ilike('subject', subject.trim());
+      q = applySchoolYearFilter(q, currentSy);
+
+      const { data, error } = await q;
+      if (!tracker.isCurrent(reqId)) return;
+      if (error || !data || data.length === 0) {
+        setAssignedTeacherState({ key: assignedTeacherKey, name: null });
+        return;
+      }
+
+      const secLower = cleanSectionName(activeSecLabel, effectiveGradeNum).toLowerCase().trim();
+      const targetSecObj = assignmentScope?.advisorySections?.find(
+        sec =>
+          Number(sec.grade_level) === effectiveGradeNum &&
+          cleanSectionName(sec.section_name, effectiveGradeNum).toLowerCase().trim() === secLower
+      );
+      const targetSecId = targetSecObj?.id ? String(targetSecObj.id).trim() : '';
+
+      const match = data
+        .filter(row => recordMatchesSchoolYear(row, currentSy))
+        .find(s => {
+          if (targetSecId && s.section_id) {
+            return String(s.section_id).trim() === targetSecId;
+          }
+          if (!s.section_id && !s.section_name) return true;
+          if (!s.section_name) return false;
+          return cleanSectionName(s.section_name, effectiveGradeNum).toLowerCase().trim() === secLower;
+        });
+
+      setAssignedTeacherState({
+        key: assignedTeacherKey,
+        name: match ? (match.teacher_name || match.teacher || match.faculty_id || 'Another Faculty Member') : null,
+      });
+    }
+
+    checkAssignedTeacher().catch(() => {
+      if (tracker.isCurrent(reqId)) {
+        setAssignedTeacherState({ key: assignedTeacherKey, name: null });
+      }
+    });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, assignmentScope, effectiveGradeNum, subject, activeSecLabel, currentSy, assignedTeacherKey]);
+
+  const assignedTeacherInfo =
+    assignedTeacherKey && assignedTeacherState.key === assignedTeacherKey
+      ? assignedTeacherState.name
+      : null;
+
+  const passingMark = activePolicy?.passing_grade != null ? Number(activePolicy.passing_grade) : 75;
+
+  // Per-subject completeness indicator for Class Advisers inspecting their advisory section
+  const advisoryCompleteness = useMemo(() => {
+    if (subject || !isAdvisoryForSection || visibleStudents.length === 0 || !assignmentScope?.ok) return [];
+    return computeSectionSubjectCompleteness({
+      students: visibleStudents,
+      summaryMap: visibleSummaryMap,
+      subjects: visibleSubjects,
+      assignmentScope,
+    });
+  }, [subject, isAdvisoryForSection, visibleStudents, visibleSummaryMap, visibleSubjects, assignmentScope]);
+
+  // Single-subject completeness count when viewing an advisory-only subject
+  const currentSubjectCompleteness = useMemo(() => {
+    if (!subject || visibleStudents.length === 0) return null;
+    let graded = 0;
+    for (const s of visibleStudents) {
+      const qg = gradeMap[s.student_record_id]?.quarter_grade;
+      if (qg !== '' && qg !== null && qg !== undefined && !Number.isNaN(Number(qg))) {
+        graded++;
+      }
+    }
+    return {
+      graded,
+      total: visibleStudents.length,
+      isComplete: graded === visibleStudents.length,
+    };
+  }, [subject, visibleStudents, gradeMap]);
 
   // Determine uniform weights display (or per-grade label when mixed grades are visible)
   const displayWeights = useMemo(() => {
@@ -500,7 +966,7 @@ export default function TeacherGradesPage() {
         ...getDepEdSubjectWeights(gradeFilter, subject, activePolicy, academicPolicies),
       };
     }
-    const distinctGrades = Array.from(new Set(students.map(s => Number(s.grade_level)).filter(Boolean)));
+    const distinctGrades = Array.from(new Set(visibleStudents.map(s => Number(s.grade_level)).filter(Boolean)));
     if (distinctGrades.length === 0) {
       return {
         isUniform: true,
@@ -513,26 +979,26 @@ export default function TeacherGradesPage() {
       return w.wwWeight === first.wwWeight && w.ptWeight === first.ptWeight && w.qaWeight === first.qaWeight;
     });
     return allMatch ? { isUniform: true, ...first } : { isUniform: false, ...first };
-  }, [subject, gradeFilter, students, activePolicy, academicPolicies]);
+  }, [subject, gradeFilter, visibleStudents, activePolicy, academicPolicies]);
 
   function autoPickSingleSection(nextGrade, nextSubject) {
-    if (!nextGrade || !nextSubject || isLeadership) return '';
+    if (!nextGrade || !nextSubject || isElevated || !assignmentScope?.ok) return '';
     const gl = Number(nextGrade);
     const cleanSubj = nextSubject.toLowerCase().trim();
-    const matches = teacherSchedules.filter(sch =>
-      Number(sch.grade_level) === gl &&
-      (sch.subject || '').toLowerCase().trim() === cleanSubj &&
-      sch.section_name
+    const matches = assignmentScope.taughtAssignments.filter(
+      t => t.gradeLevel === gl && t.subjectNorm === cleanSubj && t.sectionName
     );
-    if (matches.length === 1) {
-      const cleanSec = cleanSectionName(matches[0].section_name, gl);
-      return `${gl}::${cleanSec}`;
+    const uniqueTokens = Array.from(new Set(matches.map(m => `${gl}::${m.sectionName}`)));
+    if (uniqueTokens.length === 1) {
+      return uniqueTokens[0];
     }
     return '';
   }
 
   function updateGrade(student, field, value) {
+    if (gradingLocked || !authorizedStudentIds.has(student.student_record_id)) return;
     setSaveError('');
+    setSaved(false);
     const studentId = student.student_record_id;
     const { wwWeight, ptWeight, qaWeight } = getDepEdSubjectWeights(
       student.grade_level || gradeFilter,
@@ -540,17 +1006,26 @@ export default function TeacherGradesPage() {
       activePolicy,
       academicPolicies
     );
-    setGradeMap(prev => {
-      const updated = { ...prev[studentId], [field]: value };
+    setGradesState(prev => {
+      const baseMap = prev.key === gradesKey ? prev.gradeMap : gradeMap;
+      const updated = { ...baseMap[studentId], [field]: value };
       const computed = computeGradeRow(updated, wwWeight, ptWeight, qaWeight);
       updated.initial_grade = computed.initial_grade;
       updated.quarter_grade = computed.quarter_grade;
-      return { ...prev, [studentId]: updated };
+      return {
+        ...prev,
+        key: gradesKey,
+        gradeMap: { ...baseMap, [studentId]: updated },
+      };
     });
   }
 
   async function handleSave() {
-    if (students.length === 0 || !subject) return;
+    if (visibleStudents.length === 0 || !subject) return;
+    if (!syInfo.valid) {
+      setSaveError('Selected school year is not resolved yet. Please try again.');
+      return;
+    }
     if (isHistoricalYear) {
       alert(`Cannot edit grades for archived S.Y. ${currentSy?.year_label}. Past school years are read-only.`);
       return;
@@ -559,7 +1034,9 @@ export default function TeacherGradesPage() {
       alert('Grading is currently locked for this quarter.');
       return;
     }
-    const targetStudents = students.filter(s => authorizedStudentIds.has(s.student_record_id));
+    const targetStudents = visibleStudents.filter(
+      s => authorizedStudentIds.has(s.student_record_id) && isStudentAccessibleInRoster(rosterStudents, s)
+    );
     if (targetStudents.length === 0) {
       alert('Grade editing is restricted to assigned section teachers. Please contact school leadership for coverage or administrative authorization.');
       return;
@@ -599,8 +1076,8 @@ export default function TeacherGradesPage() {
           student_record_id:    s.student_record_id,
           subject,
           quarter,
-          school_year_id:       currentSy?.id || null,
-          school_year:          currentSy?.year_label || '2026-2027',
+          school_year_id:       syInfo.id || null,
+          school_year:          syInfo.yearLabel || null,
           written_works:        hasVal(g.written_works) ? Number(g.written_works) : null,
           performance_tasks:    hasVal(g.performance_tasks) ? Number(g.performance_tasks) : null,
           quarterly_assessment: hasVal(g.quarterly_assessment) ? Number(g.quarterly_assessment) : null,
@@ -665,8 +1142,9 @@ export default function TeacherGradesPage() {
 
       if (rows.length > 0 || idsToDelete.length > 0) {
         const gidByStu = new Map((savedRows || []).map(r => [r.student_record_id, r.grade_id]));
-        setGradeMap(prev => {
-          const next = { ...prev };
+        setGradesState(prev => {
+          if (prev.key !== gradesKey) return prev;
+          const next = { ...prev.gradeMap };
           for (const id of idsToDelete) {
             const entry = Object.entries(next).find(([, v]) => v?.grade_id === id);
             if (entry) next[entry[0]] = { ...next[entry[0]], grade_id: undefined };
@@ -676,7 +1154,7 @@ export default function TeacherGradesPage() {
               next[stuId] = { ...next[stuId], grade_id: gid };
             }
           }
-          return next;
+          return { ...prev, gradeMap: next };
         });
       }
 
@@ -692,7 +1170,21 @@ export default function TeacherGradesPage() {
 
   const activeQuarterLabel = availableQuarters.find(q => q.key === quarter)?.label || QUARTER_LABELS[quarter] || quarter;
   const hasFilters = Boolean(gradeFilter || sectionFilter || subject || search.trim());
-  const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+  const loading = rosterLoading || gradesLoading;
+  const noAssignedClasses =
+    !rosterLoading &&
+    !loadError &&
+    Boolean(assignmentScope?.ok) &&
+    !assignmentScope.isElevated &&
+    !assignmentScope.hasAnyAssignment;
+  const dateStr = new Date().toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
 
   return (
     <>
@@ -724,7 +1216,7 @@ export default function TeacherGradesPage() {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => { setGrade(''); setSectionFilter(''); setSubject(''); setSearch(''); setCustomSubjectMode(false); }}
+                onClick={() => { setGrade(''); setSectionFilter(''); setSubject(''); setSearch(''); setCustomSubjectMode(false); setSaveError(''); }}
               >
                 Clear Filters
               </button>
@@ -754,26 +1246,40 @@ export default function TeacherGradesPage() {
                 <IcoCalendar /> My Scheduled Classes (Click to quick-select):
               </div>
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {teacherSchedules.map(sch => {
-                  const schSecClean = sch.section_name ? cleanSectionName(sch.section_name, sch.grade_level) : '';
-                  const schToken = schSecClean ? `${sch.grade_level}::${schSecClean}` : '';
+                {teacherSchedules
+                  .filter(sch => {
+                    const secId = sch.section_id ? String(sch.section_id).trim() : '';
+                    if (secId) return assignmentScope?.authorizedSectionIdSet?.has(secId);
+                    const key = makeSectionKey(sch.grade_level, sch.section_name);
+                    return Boolean(key) && assignmentScope?.authorizedSectionKeySet?.has(key);
+                  })
+                  .map(sch => {
+                  const matchedSec = sch.section_id
+                    ? assignmentScope?.sectionById?.get(String(sch.section_id).trim())
+                    : null;
+                  const rawSecName = matchedSec?.section_name || sch.section_name || '';
+                  const schGrade = matchedSec?.grade_level || sch.grade_level;
+                  const schSecClean = rawSecName ? cleanSectionName(rawSecName, schGrade) : '';
+                  const schToken = schSecClean && schGrade ? `${schGrade}::${schSecClean}` : '';
                   const isSelected =
-                    String(gradeFilter) === String(sch.grade_level) &&
+                    String(gradeFilter) === String(schGrade) &&
                     subject === sch.subject &&
                     (!schSecClean || activeSecLabel.toLowerCase().trim() === schSecClean.toLowerCase().trim());
                   return (
                     <button
-                      key={sch.schedule_id}
+                      key={sch.schedule_id || `${schGrade}-${schSecClean}-${sch.subject}`}
                       type="button"
                       onClick={() => {
-                        setGrade(String(sch.grade_level || ''));
+                        setCustomSubjectMode(false);
+                        setGrade(String(schGrade || ''));
                         setSubject(sch.subject || '');
                         setSectionFilter(schToken);
+                        setSaveError('');
                       }}
                       className={`btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
                       style={{ fontSize: '12px', padding: '4px 10px' }}
                     >
-                      {sch.grade_level ? `Grade ${sch.grade_level}` : ''}
+                      {schGrade ? `Grade ${schGrade}` : ''}
                       {schSecClean ? ` (${schSecClean})` : ''} — {sch.subject}
                     </button>
                   );
@@ -790,57 +1296,62 @@ export default function TeacherGradesPage() {
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={gradeFilter}
+                disabled={authorizedGradeOptions.length === 0}
                 onChange={e => {
                   const newGrade = e.target.value;
                   setGrade(newGrade);
                   setSectionFilter('');
-                  if (subject && !customSubjectMode) {
+                  setSaveError('');
+                  if (subject && !activeCustomSubjectMode) {
                     const matchedSec = autoPickSingleSection(newGrade, subject);
                     if (matchedSec) setSectionFilter(matchedSec);
                   }
                 }}
               >
-                <option value="">All Grades</option>
-                {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
+                <option value="">{isElevated ? 'All Grades' : 'My Assigned Grades'}</option>
+                {authorizedGradeOptions.map(g => (
+                  <option key={g.value} value={g.value}>{g.label}</option>
+                ))}
               </select>
             </div>
 
-            {/* Section Filter (always enabled) */}
+            {/* Section Filter */}
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Section</label>
               <select
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={sectionFilter}
+                disabled={visibleSections.length === 0}
                 onChange={e => {
                   const val = e.target.value;
                   const parsed = parseSectionFilterToken(val);
                   if (!gradeFilter && parsed.grade) setGrade(parsed.grade);
                   setSectionFilter(val);
+                  setSaveError('');
                 }}
               >
                 <option value="">
-                  {isLeadership ? 'All Sections' : 'All Sections (Overview)'}
+                  {isElevated ? 'All Sections' : 'My Assigned & Advisory Sections'}
                 </option>
-                {availableSections.map(sec => {
+                {visibleSections.map(sec => {
                   const displayName = cleanSectionName(sec.section_name, sec.grade_level);
                   const token = `${sec.grade_level}::${displayName}`;
                   const labelBase = gradeFilter ? displayName : formatGradeSection(sec.grade_level, displayName);
                   let tag = '';
-                  if (!isLeadership && subject) {
-                    const isSecAssigned = teacherSchedules.some(sch => {
-                      if (Number(sch.grade_level) !== Number(sec.grade_level)) return false;
-                      if ((sch.subject || '').toLowerCase().trim() !== subject.toLowerCase().trim()) return false;
-                      if (!sch.section_name) return true;
-                      return cleanSectionName(sch.section_name, sec.grade_level).toLowerCase().trim() === displayName.toLowerCase().trim();
+                  if (!isElevated && assignmentScope?.ok) {
+                    const secId = sec.id != null ? String(sec.id).trim() : '';
+                    const reqSubjNorm = subject ? subject.toLowerCase().trim() : '';
+                    const isSecAssigned = assignmentScope.taughtAssignments.some(t => {
+                      if (reqSubjNorm && t.subjectNorm !== reqSubjNorm) return false;
+                      return Boolean(secId) && String(t.sectionId) === secId;
                     });
-                    const isAdv = isAdviserForClass(profile, availableSections, sec.grade_level, displayName);
+                    const isAdv = Boolean(secId) && assignmentScope.advisorySectionIds.has(secId);
                     if (isSecAssigned) tag = ' (Assigned)';
-                    else if (isAdv) tag = ' (Advisory)';
-                    else tag = ' (Read-Only)';
+                    else if (isAdv) tag = subject ? ' (View only - advisory)' : ' (Advisory)';
                   }
                   return (
-                    <option key={sec.id} value={token}>
+                    <option key={sec.id || token} value={token}>
                       {labelBase}{tag}
                     </option>
                   );
@@ -852,24 +1363,27 @@ export default function TeacherGradesPage() {
             <div className="form-group" style={{ marginBottom: 0 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                 <label style={{ margin: 0 }}>Subject</label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomSubjectMode(prev => !prev);
-                    if (customSubjectMode) setSubject('');
-                  }}
-                  style={{ background: 'none', border: 'none', color: '#8B0000', fontSize: '12px', cursor: 'pointer', textDecoration: 'underline' }}
-                >
-                  {customSubjectMode ? 'Select from list' : '+ Enter custom'}
-                </button>
+                {isElevated && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomSubjectMode(prev => !prev);
+                      if (activeCustomSubjectMode) setSubject('');
+                      setSaveError('');
+                    }}
+                    style={{ background: 'none', border: 'none', color: '#8B0000', fontSize: '12px', cursor: 'pointer', textDecoration: 'underline' }}
+                  >
+                    {activeCustomSubjectMode ? 'Select from list' : '+ Enter custom'}
+                  </button>
+                )}
               </div>
-              {customSubjectMode ? (
+              {activeCustomSubjectMode ? (
                 <input
                   className="filter-select"
                   style={{ width: '100%' }}
                   placeholder="Type subject name..."
                   value={subject}
-                  onChange={e => setSubject(e.target.value)}
+                  onChange={e => { setSubject(e.target.value); setSaveError(''); }}
                   autoFocus
                 />
               ) : (
@@ -877,9 +1391,11 @@ export default function TeacherGradesPage() {
                   className="filter-select"
                   style={{ width: '100%' }}
                   value={subject}
+                  disabled={!isElevated && visibleSubjects.length === 0}
                   onChange={e => {
                     const val = e.target.value;
-                    if (val === '__custom__') {
+                    setSaveError('');
+                    if (val === '__custom__' && isElevated) {
                       setCustomSubjectMode(true);
                       setSubject('');
                     } else {
@@ -892,8 +1408,8 @@ export default function TeacherGradesPage() {
                   }}
                 >
                   <option value="">Select Subject</option>
-                  {subjects.map(s => <option key={s} value={s}>{s}</option>)}
-                  <option value="__custom__">+ Enter Custom Subject...</option>
+                  {visibleSubjects.map(s => <option key={s} value={s}>{s}</option>)}
+                  {isElevated && <option value="__custom__">+ Enter Custom Subject...</option>}
                 </select>
               )}
             </div>
@@ -901,7 +1417,12 @@ export default function TeacherGradesPage() {
             {/* Quarter / Period */}
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Quarter / Period</label>
-              <select className="filter-select" style={{ width: '100%' }} value={quarter} onChange={e => setQuarter(e.target.value)}>
+              <select
+                className="filter-select"
+                style={{ width: '100%' }}
+                value={quarter}
+                onChange={e => { setQuarter(e.target.value); setSaveError(''); setSaved(false); }}
+              >
                 {availableQuarters.map(q => (
                   <option key={q.key} value={q.key}>
                     {q.label} {q.semester ? `(${q.semester})` : ''}
@@ -952,20 +1473,59 @@ export default function TeacherGradesPage() {
           </div>
         </div>
 
-        {/* Grades / Roster Card (Always Visible) */}
+        {/* Grades / Roster Card */}
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
             <h2 className="card-title">
-              {gradeFilter ? `Grade ${gradeFilter}` : 'All Grades'}
+              {gradeFilter ? `Grade ${gradeFilter}` : isElevated ? 'All Grades' : 'My Assigned Grades'}
               {activeSecLabel ? ` (${activeSecLabel})` : ''}
               {subject ? ` — ${subject}` : ' — Student Grade Overview'}
               {' — '}
               {activeQuarterLabel}
             </h2>
-            <span style={{ fontSize: '13px', color: '#666', fontWeight: '600' }}>
-              {students.length} {students.length === 1 ? 'student' : 'students'}
+            <span style={{ fontSize: '13px', color: '#666', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {isAdvisoryViewOnly && (
+                <span style={{
+                  fontSize: '11px',
+                  fontWeight: '700',
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: '#fef3c7',
+                  color: '#92400e',
+                  border: '1px solid #fde68a',
+                }}>
+                  View only (advisory)
+                </span>
+              )}
+              {isAdvisoryViewOnly && currentSubjectCompleteness && (
+                <span style={{
+                  fontSize: '11px',
+                  fontWeight: '700',
+                  padding: '2px 8px',
+                  borderRadius: '12px',
+                  background: currentSubjectCompleteness.isComplete ? '#dcfce7' : '#fee2e2',
+                  color: currentSubjectCompleteness.isComplete ? '#166534' : '#991b1b',
+                }}>
+                  {currentSubjectCompleteness.isComplete ? 'Complete' : 'Incomplete'} ({currentSubjectCompleteness.graded}/{currentSubjectCompleteness.total})
+                </span>
+              )}
+              {!loading && !loadError && !gradesError && (
+                <span>{visibleStudents.length} {visibleStudents.length === 1 ? 'student' : 'students'}</span>
+              )}
             </span>
           </div>
+
+          {loadError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+              Unable to load grading roster: {loadError}
+            </div>
+          )}
+
+          {gradesError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+              Unable to load grades: {gradesError}
+            </div>
+          )}
 
           {/* Grading Lock Banner */}
           {gradingLocked && (
@@ -989,39 +1549,35 @@ export default function TeacherGradesPage() {
             </div>
           )}
 
-          {/* Read-Only Authorization Warning Banner (only when Subject IS selected and 0 visible students are authorized) */}
-          {subject && !gradingLocked && students.length > 0 && !isAuthorizedToGrade && (
+          {/* Read-Only Advisory Notice */}
+          {isAdvisoryViewOnly && (
             <div style={{
               display: 'flex',
-              alignItems: 'flex-start',
-              gap: '12px',
-              padding: '14px 18px',
-              backgroundColor: '#fff8f6',
-              border: '1px solid #fecaca',
-              borderLeft: '5px solid #b91c1c',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '10px',
+              padding: '10px 16px',
+              backgroundColor: '#fffbeb',
+              border: '1px solid #fde68a',
+              borderLeft: '4px solid #d97706',
               borderRadius: '8px',
-              margin: '0 16px 14px 16px',
-              fontSize: '13px',
-              color: '#991b1b',
-              lineHeight: '1.5',
+              margin: '0 16px 12px 16px',
+              fontSize: '12px',
+              color: '#92400e',
             }}>
-              <div style={{ marginTop: '2px', flexShrink: 0 }}><IcoLock /></div>
-              <div>
-                <strong>Read-Only Mode:</strong> You are not scheduled to teach {activeSecLabel ? <strong>{activeSecLabel}</strong> : 'these students'} for <strong>{subject}</strong>.
-                {assignedTeacherInfo && (
-                  <div style={{ margin: '4px 0', fontSize: '12px', color: '#7f1d1d' }}>
-                    Officially Assigned Faculty: <strong>{assignedTeacherInfo}</strong>
-                  </div>
-                )}
-                <div style={{ marginTop: '4px', fontSize: '12px', color: '#991b1b' }}>
-                  Grade editing is restricted to assigned section teachers unless explicitly authorized by school leadership for coverage or administrative duties.
-                </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <IcoUserCheck />
+                <span>
+                  <strong>View only (advisory):</strong> You are viewing <strong>{subject}</strong> for your advisory section{activeSecLabel ? <> (<strong>{activeSecLabel}</strong>)</> : ''} to check grade completeness.
+                  {assignedTeacherInfo ? <> Assigned subject teacher: <strong>{assignedTeacherInfo}</strong>.</> : ''} Only the assigned subject teacher or a faculty member with Coverage Authorization can edit these grades.
+                </span>
               </div>
             </div>
           )}
 
-          {/* Leadership Authorization Info Banner */}
-          {subject && isLeadership && (
+          {/* Explicit Elevated Authorization Info Banner */}
+          {subject && isElevated && (
             <div style={{
               display: 'flex',
               alignItems: 'center',
@@ -1037,40 +1593,67 @@ export default function TeacherGradesPage() {
             }}>
               <IcoShield />
               <span>
-                <strong>Leadership Authorization Active:</strong> You have administrative and coverage grade editing permissions ({profile?.position || profile?.role || 'School Leadership'}).
-              </span>
-            </div>
-          )}
-
-          {/* Advisory Class Notice */}
-          {subject && !isLeadership && isAdvisoryForSection && isAuthorizedToGrade && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              padding: '10px 16px',
-              backgroundColor: '#f0fdf4',
-              border: '1px solid #bbf7d0',
-              borderLeft: '4px solid #16a34a',
-              borderRadius: '8px',
-              margin: '0 16px 12px 16px',
-              fontSize: '12px',
-              color: '#166534',
-            }}>
-              <IcoUserCheck />
-              <span>
-                <strong>Class Adviser Authorization:</strong> Grade editing enabled as designated Class Adviser for <strong>{activeSecLabel}</strong>.
+                <strong>Elevated Grade Authorization Active:</strong>{' '}
+                {profile?.coverage_authorized === true
+                  ? 'Coverage Authorization is enabled for your account.'
+                  : 'Authorized Administrator grade override is active.'}
               </span>
             </div>
           )}
 
           {loading ? (
             <p className="empty-message">Loading students...</p>
-          ) : students.length === 0 ? (
-            <p className="empty-message">No students found matching the selected filters.</p>
+          ) : loadError || gradesError ? (
+            <p className="empty-message">Grades could not be loaded. Please try refreshing.</p>
+          ) : noAssignedClasses ? (
+            <p className="empty-message">{NO_ASSIGNED_CLASSES_MESSAGE}</p>
+          ) : visibleStudents.length === 0 ? (
+            <p className="empty-message">
+              No grades are visible for the selected filters. You can only view grades for subjects you teach or sections where you are the Class Adviser.
+            </p>
           ) : !subject ? (
-            /* ── Roster Overview Mode (Shown Immediately Before Picking a Subject) ── */
+            /* ── Roster Overview Mode (Shown Before Picking a Subject) ── */
             <>
+              {advisoryCompleteness.length > 0 && (
+                <div style={{
+                  padding: '12px 16px',
+                  background: '#fffbeb',
+                  borderBottom: '1px solid #fde68a',
+                  fontSize: '12px',
+                  color: '#78350f',
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+                    <strong>
+                      Advisory Grade Completeness — {effectiveGradeNum ? `Grade ${effectiveGradeNum} ` : ''}{activeSecLabel} ({activeQuarterLabel})
+                    </strong>
+                    <span style={{ fontWeight: '600' }}>
+                      {advisoryCompleteness.filter(c => c.isComplete).length}/{advisoryCompleteness.length} subjects complete
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    {advisoryCompleteness.map(c => (
+                      <button
+                        key={c.subject}
+                        type="button"
+                        onClick={() => setSubject(c.subject)}
+                        style={{
+                          background: c.isComplete ? '#f0fdf4' : '#ffffff',
+                          border: `1px solid ${c.isComplete ? '#86efac' : '#fcd34d'}`,
+                          color: c.isComplete ? '#166534' : '#92400e',
+                          borderRadius: '6px',
+                          padding: '3px 9px',
+                          fontSize: '11.5px',
+                          fontWeight: '600',
+                          cursor: 'pointer',
+                        }}
+                        title={c.canEdit ? `Click to edit ${c.subject} grades` : `Click to inspect ${c.subject} (View only - advisory)`}
+                      >
+                        {c.subject}: {c.gradedCount}/{c.totalStudents} {c.isComplete ? '(Complete)' : '(Incomplete)'}{!c.canEdit ? ' · View only (advisory)' : ''}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div style={{
                 padding: '10px 16px',
                 background: '#fff8f6',
@@ -1079,7 +1662,7 @@ export default function TeacherGradesPage() {
                 color: '#8B0000',
                 fontWeight: '500',
               }}>
-                Select a <strong>Subject</strong> above (or click any recorded subject pill below) to enter or update Written Works, Performance Tasks, and Quarterly Assessment scores.
+                Select a <strong>Subject</strong> above (or click any recorded subject pill below) to view or encode Written Works, Performance Tasks, and Quarterly Assessment scores.
               </div>
               <div className="table-container">
                 <table className="data-table">
@@ -1093,8 +1676,8 @@ export default function TeacherGradesPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {students.map((s, i) => {
-                      const recorded = summaryMap[s.student_record_id] ?? [];
+                    {visibleStudents.map((s, i) => {
+                      const recorded = visibleSummaryMap[s.student_record_id] ?? [];
                       return (
                         <tr key={s.student_record_id}>
                           <td style={{ color: '#888', width: '36px' }}>{i + 1}</td>
@@ -1205,16 +1788,33 @@ export default function TeacherGradesPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {students.map((s, i) => {
+                    {visibleStudents.map((s, i) => {
                       const g = gradeMap[s.student_record_id] ?? {};
                       const qg = parseFloat(g.quarter_grade);
                       const isPassing = !isNaN(qg) && qg >= passingMark;
                       const canEditRow = !gradingLocked && authorizedStudentIds.has(s.student_record_id);
+                      const isAdvOnlyRow = advisoryOnlyStudentIds.has(s.student_record_id);
                       return (
-                        <tr key={s.student_record_id} style={{ opacity: canEditRow || isLeadership ? 1 : 0.78 }}>
+                        <tr key={s.student_record_id} style={{ opacity: canEditRow || isElevated ? 1 : 0.85 }}>
                           <td style={{ color: '#888' }}>{i + 1}</td>
                           <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
-                          <td style={{ fontWeight: '600', whiteSpace: 'nowrap' }}>{s.first_name} {s.last_name}</td>
+                          <td style={{ fontWeight: '600', whiteSpace: 'nowrap' }}>
+                            {s.first_name} {s.last_name}
+                            {isAdvOnlyRow && (
+                              <span style={{
+                                marginLeft: '6px',
+                                fontSize: '10px',
+                                fontWeight: '700',
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                border: '1px solid #fde68a',
+                              }}>
+                                View only (advisory)
+                              </span>
+                            )}
+                          </td>
                           <td>
                             <span style={{
                               display: 'inline-block',
@@ -1257,7 +1857,26 @@ export default function TeacherGradesPage() {
                           <td>
                             <input
                               value={g.remarks ?? ''}
-                              onChange={e => setGradeMap(prev => ({ ...prev, [s.student_record_id]: { ...prev[s.student_record_id], remarks: e.target.value } }))}
+                              onChange={e => {
+                                if (!canEditRow) return;
+                                const nextRemarks = e.target.value;
+                                setSaveError('');
+                                setSaved(false);
+                                setGradesState(prev => {
+                                  const baseMap = prev.key === gradesKey ? prev.gradeMap : gradeMap;
+                                  return {
+                                    ...prev,
+                                    key: gradesKey,
+                                    gradeMap: {
+                                      ...baseMap,
+                                      [s.student_record_id]: {
+                                        ...baseMap[s.student_record_id],
+                                        remarks: nextRemarks,
+                                      },
+                                    },
+                                  };
+                                });
+                              }}
                               placeholder="Optional"
                               disabled={!canEditRow}
                               style={{
@@ -1283,23 +1902,25 @@ export default function TeacherGradesPage() {
                     Grading is locked
                   </span>
                 )}
-                {!gradingLocked && !isAuthorizedToGrade && (
-                  <span style={{ fontSize: '13px', color: '#b91c1c', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <IcoLock /> Read-Only: Not assigned to this section
+                {!gradingLocked && isAdvisoryViewOnly && (
+                  <span style={{ fontSize: '13px', color: '#92400e', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <IcoUserCheck /> View only (advisory)
                   </span>
                 )}
-                {!gradingLocked && authorizedCount > 0 && authorizedCount < students.length && (
+                {!gradingLocked && authorizedCount > 0 && authorizedCount < visibleStudents.length && (
                   <span style={{ fontSize: '12px', color: '#64748b' }}>
                     Saving will update your {authorizedCount} assigned {authorizedCount === 1 ? 'student' : 'students'}.
                   </span>
                 )}
-                <button
-                  className="btn btn-primary"
-                  onClick={handleSave}
-                  disabled={saving || gradingLocked || !isAuthorizedToGrade}
-                >
-                  <IcoSave /> {gradingLocked ? 'Locked' : !isAuthorizedToGrade ? 'Read-Only (Unauthorized)' : saving ? 'Saving...' : saved ? 'Saved!' : 'Save Grades'}
-                </button>
+                {isAuthorizedToGrade && (
+                  <button
+                    className="btn btn-primary"
+                    onClick={handleSave}
+                    disabled={saving || gradingLocked}
+                  >
+                    <IcoSave /> {gradingLocked ? 'Locked' : saving ? 'Saving...' : saved ? 'Saved!' : 'Save Grades'}
+                  </button>
+                )}
               </div>
             </>
           )}

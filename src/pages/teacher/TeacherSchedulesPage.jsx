@@ -1,8 +1,14 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { formatGradeSection, cleanSectionName } from '../../utils/formatters';
 import { parseScheduleDays, scheduleIncludesDay, formatDaysShort } from '../../utils/scheduleDays';
+import {
+  resolveSchoolYearIdentity,
+  createLatestRequestTracker,
+  fetchTeacherSchedules,
+  hasValidTeacherIdentity,
+} from '../../utils/teacherRoster';
 
 /* ── SVG Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoCalendar() {
@@ -97,64 +103,71 @@ function fmtTime(t) {
 }
 
 export default function TeacherSchedulesPage() {
-  const { supabase, profile, activeSchoolYear, selectedSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
+  const { supabase, profile, selectedSchoolYear, activeQuarter, selectedQuarter, isHistoricalYear } = useAuth();
   const navigate = useNavigate();
 
-  const currentSy = selectedSchoolYear || activeSchoolYear;
+  const currentSy = selectedSchoolYear || null;
 
-  const [schedules, setSchedules] = useState([]);
-  const [loading, setLoading]     = useState(true);
+  const [schedState, setSchedState] = useState({
+    key: '',
+    rows: [],
+    error: '',
+  });
   const [dayFilter, setDayFilter] = useState('all');
   const [viewMode, setViewMode]   = useState('grid'); // 'grid' (columns) | 'table'
 
+  const requestTrackerRef = useRef(createLatestRequestTracker());
+
+  const syInfo = resolveSchoolYearIdentity(currentSy);
+  const teacherKey =
+    profile?.faculty_record_id ?? profile?.faculty_id ?? profile?.email ?? '';
+  const contextKey =
+    supabase && hasValidTeacherIdentity(profile) && syInfo.id
+      ? `${teacherKey}|${syInfo.id}|${isHistoricalYear ? '1' : '0'}`
+      : '';
+
   useEffect(() => {
-    let ignore = false;
-    async function loadSchedules() {
-      if (!profile) return;
-      setLoading(true);
+    const tracker = requestTrackerRef.current;
+    const reqId = tracker.next();
 
-      const email = (profile.email || '').toLowerCase().trim();
-      const facId = (profile.faculty_id || '').toLowerCase().trim();
-      const facRecId = profile.faculty_record_id ? String(profile.faculty_record_id) : '';
-      const fullName = `${profile.first_name || ''} ${profile.last_name || ''}`.toLowerCase().trim();
-
-      const syMatches = (s) => {
-        if (!currentSy) return true;
-        if (s.school_year_id && currentSy.id) return s.school_year_id === currentSy.id;
-        if (s.school_year && currentSy.year_label) return s.school_year === currentSy.year_label;
-        return !isHistoricalYear;
+    if (!contextKey) {
+      return () => {
+        tracker.invalidate();
       };
-
-      const isMySchedule = (s) => {
-        const t = (s.teacher || '').toLowerCase().trim();
-        const f = String(s.faculty_id ?? '').toLowerCase().trim();
-        const fr = s.faculty_record_id ? String(s.faculty_record_id) : '';
-        const tn = (s.teacher_name || '').toLowerCase().trim();
-        return (
-          (email && (t === email || tn === email)) ||
-          (facId && (f === facId || t === facId)) ||
-          (facRecId && (fr === facRecId || f === facRecId)) ||
-          (fullName && (t === fullName || tn === fullName))
-        );
-      };
-
-      const { data: allData, error: allErr } = await supabase
-        .from('schedules')
-        .select('*')
-        .order('day_of_week')
-        .order('time_start');
-
-      if (!allErr && allData) {
-        const matched = allData.filter(s => isMySchedule(s) && syMatches(s));
-        if (!ignore) { setSchedules(matched); setLoading(false); return; }
-      }
-
-      if (!ignore) { setSchedules([]); setLoading(false); }
     }
 
-    loadSchedules();
-    return () => { ignore = true; };
-  }, [supabase, profile, currentSy, isHistoricalYear]);
+    fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear, {
+      throwOnError: true,
+    })
+      .then(matched => {
+        if (!tracker.isCurrent(reqId)) return;
+        // Double-check canonical school_year_id alignment against currentSy
+        const scoped = (matched ?? []).filter(
+          s => !s.school_year_id || String(s.school_year_id).trim() === syInfo.id
+        );
+        setSchedState({ key: contextKey, rows: scoped, error: '' });
+      })
+      .catch(err => {
+        if (!tracker.isCurrent(reqId)) return;
+        setSchedState({
+          key: contextKey,
+          rows: [],
+          error: err?.message || 'Failed to load teaching schedules for the selected school year.',
+        });
+      });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, syInfo.id, contextKey]);
+
+  const isCurrentSched = Boolean(contextKey) && schedState.key === contextKey;
+  const schedules = useMemo(
+    () => (isCurrentSched ? schedState.rows : []),
+    [isCurrentSched, schedState.rows]
+  );
+  const loadError = isCurrentSched ? schedState.error : '';
+  const loading = !isCurrentSched;
 
   // Derived stats (count class sessions across multi-day rows)
   const totalClasses = useMemo(
@@ -199,19 +212,25 @@ export default function TeacherSchedulesPage() {
   });
 
   function handleGoToGrades(s) {
+    if (!s.section_id && !s.section_name) return;
     navigate('/teacher/grades', {
       state: {
+        presetSchoolYearId: currentSy?.id || '',
         presetGrade: s.grade_level,
         presetSubject: s.subject,
+        presetSectionId: s.section_id || '',
         presetSection: s.section_name ? cleanSectionName(s.section_name, s.grade_level) : '',
       },
     });
   }
 
   function handleGoToAttendance(s) {
+    if (!s.section_id && !s.section_name) return;
     navigate('/teacher/attendance', {
       state: {
+        presetSchoolYearId: currentSy?.id || '',
         presetGrade: s.grade_level,
+        presetSectionId: s.section_id || '',
         presetSection: s.section_name ? cleanSectionName(s.section_name, s.grade_level) : '',
       },
     });
@@ -234,7 +253,7 @@ export default function TeacherSchedulesPage() {
             gap: '6px',
             boxShadow: '0 2px 6px rgba(139,0,0,0.15)',
           }}>
-            <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'S.Y. 2025-2026'}</span>
+            <span>{currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'Loading S.Y...'}</span>
             {!isHistoricalYear && (selectedQuarter || activeQuarter) && (
               <span style={{ background: 'rgba(255,255,255,0.2)', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '11px' }}>
                 {(selectedQuarter || activeQuarter).quarter_name}
@@ -290,7 +309,7 @@ export default function TeacherSchedulesPage() {
               <IcoCalendar />
               Weekly Timetable — {profile?.first_name} {profile?.last_name}
               <span style={{ fontSize: '13px', fontWeight: '400', color: '#666', marginLeft: '6px' }}>
-                ({currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'S.Y. 2025-2026'})
+                ({currentSy?.year_label ? `S.Y. ${currentSy.year_label}` : 'Loading S.Y...'})
               </span>
             </h2>
 
@@ -339,8 +358,16 @@ export default function TeacherSchedulesPage() {
             </div>
           </div>
 
+          {loadError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+              Unable to load teaching schedules: {loadError}
+            </div>
+          )}
+
           {loading ? (
             <p className="empty-message">Loading teaching schedules...</p>
+          ) : loadError ? (
+            <p className="empty-message">Schedules could not be loaded. Please try refreshing.</p>
           ) : schedules.length === 0 ? (
             <div style={{ textAlign: 'center', padding: '50px 20px', color: '#666' }}>
               <h3 style={{ color: '#8B0000', marginBottom: '8px' }}>No Schedules Assigned Yet</h3>

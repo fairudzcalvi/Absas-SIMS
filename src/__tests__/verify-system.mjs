@@ -31,6 +31,23 @@ import {
 import { getSchoolYearStartYear } from '../utils/formatters.js';
 import { formatStudentId } from '../utils/studentId.js';
 import { formatFacultyId } from '../utils/facultyId.js';
+import {
+  canTeacherEditStudent,
+  getTeacherGradeAccess,
+  canTeacherViewGrade,
+  canTeacherEditGrade,
+  computeSectionSubjectCompleteness,
+} from '../utils/teacherRoster.js';
+import {
+  PORTAL_ROLES,
+  PORTAL_ROLE_MAP,
+  ROLE_HOME,
+  BLOCKED_FACULTY_STATUSES,
+  BLOCKED_STUDENT_STATUSES,
+  getAdminDisplayRole,
+  getRoleDocLabel,
+} from '../lib/roles.js';
+import { runTeacherFilteringTests } from './teacher-filtering.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +66,19 @@ function test(name, fn) {
   totalTests++;
   try {
     fn();
+    passedTests++;
+    console.log(`[PASS] ${name}`);
+  } catch (err) {
+    failedTests++;
+    console.error(`[FAIL] ${name}`);
+    console.error(`       Error: ${err.message}`);
+  }
+}
+
+async function testAsync(name, fn) {
+  totalTests++;
+  try {
+    await fn();
     passedTests++;
     console.log(`[PASS] ${name}`);
   } catch (err) {
@@ -180,14 +210,16 @@ test('Active students do not leak across school years in Overview, Student Recor
 
   const classListCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'ClassListPage.jsx'), 'utf8');
   assert.ok(
-    classListCode.includes('enrByStu.has(s.student_record_id) && !excludedInSy.has(s.student_record_id)'),
-    'ClassListPage must scope active S.Y. roster to students enrolled in currentSy.id'
+    classListCode.includes('resolveTeacherAssignmentScope') &&
+      classListCode.includes('fetchScopedStudents') &&
+      !/\.from\(['"]students['"]\)\s*\.select\(['"]\*['"]\)/.test(classListCode),
+    'ClassListPage must delegate roster loading to shared assignment-scoped fetchScopedStudents'
   );
 
   const rosterCode = fs.readFileSync(path.join(rootDir, 'src', 'utils', 'teacherRoster.js'), 'utf8');
   assert.ok(
-    rosterCode.includes('!currentSy?.id && !isHistoricalYear'),
-    'fetchScopedStudents must only fall back to global students when no school_years row exists'
+    rosterCode.includes('if (!sy.id)') && rosterCode.includes(".eq('school_year_id', sy.id)"),
+    'fetchScopedStudents must fail closed when school_year_id is missing and scope enrollments by school_year_id'
   );
 
   const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
@@ -228,7 +260,10 @@ test('Class sections are strictly partitioned by school year with copy support a
   assert.ok(facCode.includes("school_year_id', currentSy.id"), 'FacultyPage must filter sections by currentSy.id');
 
   const classListCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'ClassListPage.jsx'), 'utf8');
-  assert.ok(classListCode.includes("school_year_id', currentSy.id"), 'ClassListPage must filter sections by currentSy.id');
+  assert.ok(
+    classListCode.includes('resolveTeacherAssignmentScope'),
+    'ClassListPage must load sections partitioned by selected school year via resolveTeacherAssignmentScope'
+  );
 });
 
 // ==========================================
@@ -809,6 +844,269 @@ test('Faculty subject picker scopes selection per grade so other grades of the s
   const facCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FacultyPage.jsx'), 'utf8');
   assert.ok(facCode.includes('isFacultySubjectEntrySelected') && facCode.includes('formatFacultySubjectLabel'));
 });
+
+// ==========================================
+// TEST SUITE 8: Centralized DB Client, Cross-Role Fixes & Hardening
+// ==========================================
+
+test('Single centralized Supabase client is used by AuthContext and authProvisioning with no duplicate createClient in pages', () => {
+  const clientPath = path.join(rootDir, 'src', 'lib', 'supabaseClient.js');
+  assert.ok(fs.existsSync(clientPath), 'src/lib/supabaseClient.js must exist');
+  const clientCode = fs.readFileSync(clientPath, 'utf8');
+  assert.ok(clientCode.includes('isSupabaseConfigured'), 'supabaseClient must export isSupabaseConfigured');
+  assert.ok(clientCode.includes('createEphemeralSupabaseClient'), 'supabaseClient must export createEphemeralSupabaseClient');
+  assert.ok(clientCode.includes('logDbError'), 'supabaseClient must export logDbError');
+
+  const authCode = fs.readFileSync(path.join(rootDir, 'src', 'contexts', 'AuthContext.jsx'), 'utf8');
+  assert.ok(!authCode.includes("from '@supabase/supabase-js'"), 'AuthContext must not call createClient directly');
+  assert.ok(authCode.includes("from '../lib/supabaseClient'"), 'AuthContext must import centralized supabaseClient');
+  assert.ok(authCode.includes('!isSupabaseConfigured'), 'AuthContext must guard missing Supabase config cleanly');
+
+  const provCode = fs.readFileSync(path.join(rootDir, 'src', 'utils', 'authProvisioning.js'), 'utf8');
+  assert.ok(!provCode.includes("from '@supabase/supabase-js'"), 'authProvisioning must not duplicate createClient');
+  assert.ok(provCode.includes('createEphemeralSupabaseClient'), 'authProvisioning must delegate to centralized client');
+
+  assert.ok(fs.existsSync(path.join(rootDir, '.env.example')), '.env.example must exist');
+});
+
+test('TeacherGradesPage calls fetchScopedStudents with object options and fails closed on lock query errors', () => {
+  const tgCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherGradesPage.jsx'), 'utf8');
+  assert.ok(
+    !tgCode.includes('fetchScopedStudents(supabase,'),
+    'TeacherGradesPage must not call fetchScopedStudents with positional supabase argument'
+  );
+  assert.ok(
+    tgCode.includes('fetchScopedStudents({') && tgCode.includes('assignmentScope: scope'),
+    'TeacherGradesPage must pass assignmentScope inside options object to fetchScopedStudents'
+  );
+  assert.ok(
+    tgCode.includes('setGradingLocked(qErr ? true'),
+    'TeacherGradesPage must fail closed when quarter lock lookup errors'
+  );
+});
+
+test('EnrollmentPage preserves UUID strings for school_year_id and scholarship_id on transferee carried-over grants', () => {
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(!enrCode.includes('syId ? Number(syId)'), 'EnrollmentPage must not cast UUID school_year_id with Number()');
+  assert.ok(!enrCode.includes('Number(schObj.id)'), 'EnrollmentPage must not cast UUID scholarship_id with Number()');
+  assert.ok(enrCode.includes('school_year_id: syId || null'), 'EnrollmentPage must store UUID school_year_id as string');
+  assert.ok(enrCode.includes('school_year: syLabel'), 'EnrollmentPage must store school_year label for ScholarshipsPage filter');
+});
+
+test('CreateLoginModal links auth user_id back to students/faculty, and TeacherSidebar avoids admin fallback label', () => {
+  const modalCode = fs.readFileSync(path.join(rootDir, 'src', 'components', 'CreateLoginModal.jsx'), 'utf8');
+  assert.ok(modalCode.includes('update({ user_id: res.user.id })'), 'CreateLoginModal must anchor auth user_id onto students/faculty');
+
+  const tsCode = fs.readFileSync(path.join(rootDir, 'src', 'components', 'TeacherSidebar.jsx'), 'utf8');
+  assert.ok(!tsCode.includes('System Administrator'), 'TeacherSidebar must not fall back to System Administrator');
+});
+
+test('Student Grades & Transcript guard unenrolled historical S.Y. against false Financial Hold, and StudentBalance uses scoped RPC', () => {
+  const sgCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'student', 'StudentGradesPage.jsx'), 'utf8');
+  const stCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'student', 'StudentTranscriptPage.jsx'), 'utf8');
+  const sbCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'student', 'StudentBalancePage.jsx'), 'utf8');
+  const sfCode = fs.readFileSync(path.join(rootDir, 'src', 'utils', 'schoolFeesRegistry.js'), 'utf8');
+
+  assert.ok(sgCode.includes('const hasRecordInSy = Boolean('), 'StudentGradesPage must guard unenrolled historical S.Y.');
+  assert.ok(stCode.includes('const hasRecordInSy = Boolean('), 'StudentTranscriptPage must guard unenrolled historical S.Y.');
+  assert.ok(sbCode.includes('fetchStudentOwnAdditionalFees'), 'StudentBalancePage must use student-scoped additional fees loader');
+  assert.ok(sfCode.includes("rpc('get_my_additional_fees')"), 'schoolFeesRegistry must call get_my_additional_fees RPC');
+});
+
+test('SettingsPage aborts S.Y. bulk archiving on read error and hides all 4 internal JSON registries from Policies UI', () => {
+  const setCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SettingsPage.jsx'), 'utf8');
+  assert.ok(setCode.includes('if (readFailures.length > 0)'), 'handleSetActiveSY must abort bulk archiving when any DB read fails');
+  assert.ok(setCode.includes('Student Financial Assistance Registry'), 'SettingsPage must hide Financial Assistance Registry row');
+  assert.ok(setCode.includes('Student Additional Fees Registry'), 'SettingsPage must hide Additional Fees Registry row');
+  assert.ok(setCode.includes('School Year Subject Assignments'), 'SettingsPage must hide Subject SY Registry row');
+});
+
+// ==========================================
+// TEST SUITE 9: Doc vs. Code Conflict Resolutions & Role Mapping
+// ==========================================
+
+test('Centralized role mapping reconciles Doc portal names, DB tables, routes, and blocked statuses', () => {
+  assert.equal(ROLE_HOME[PORTAL_ROLES.ADMIN], '/dashboard');
+  assert.equal(ROLE_HOME[PORTAL_ROLES.TEACHER], '/teacher');
+  assert.equal(ROLE_HOME[PORTAL_ROLES.STUDENT], '/student');
+  assert.equal(getRoleDocLabel(PORTAL_ROLES.ADMIN), 'Admin / Registrar / Finance');
+  assert.equal(getRoleDocLabel(PORTAL_ROLES.TEACHER), 'Teacher / Adviser');
+  assert.equal(getRoleDocLabel(PORTAL_ROLES.STUDENT), 'Student');
+  assert.equal(PORTAL_ROLE_MAP[PORTAL_ROLES.ADMIN].dbTable, 'admins');
+  assert.equal(PORTAL_ROLE_MAP[PORTAL_ROLES.TEACHER].dbTable, 'faculty');
+  assert.equal(PORTAL_ROLE_MAP[PORTAL_ROLES.STUDENT].dbTable, 'students');
+  assert.equal(getAdminDisplayRole({ account_type: 'Registrar' }), 'Registrar');
+  assert.equal(getAdminDisplayRole({}), 'Admin / Registrar / Finance');
+  assert.ok(BLOCKED_STUDENT_STATUSES.includes('archived') && BLOCKED_STUDENT_STATUSES.includes('dropped'));
+  assert.ok(BLOCKED_FACULTY_STATUSES.includes('archived') && BLOCKED_FACULTY_STATUSES.includes('resigned'));
+
+  const setCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'SettingsPage.jsx'), 'utf8');
+  assert.ok(!setCode.includes('System Role: </span>Super Administrator'), 'SettingsPage must not hardcode Super Administrator');
+  assert.ok(setCode.includes('getAdminDisplayRole(profile)'), 'SettingsPage must render role via getAdminDisplayRole');
+});
+
+test('Grade Access Rules (5 cases): taught (view+edit), advisory (view-only), other section (hidden), unrelated teacher (hidden), coverage auth (edit)', () => {
+  // Teacher 1 is Class Adviser of Grade 6-Araneta and teaches Mathematics in Grade 6-Araneta
+  const teacher1 = {
+    faculty_record_id: 10,
+    faculty_id: 'FAC-2026-010',
+    role: 'Both',
+    position: 'Subject Teacher',
+    coverage_authorized: false,
+  };
+  // Teacher 2 teaches Grade 7-Diamond Science only (unrelated to Grade 6-Araneta)
+  const unrelatedTeacher = {
+    faculty_record_id: 20,
+    faculty_id: 'FAC-2026-020',
+    role: 'Teacher',
+    position: 'Subject Teacher',
+    coverage_authorized: false,
+  };
+  // Teacher 3 has active Coverage Authorization
+  const coverageTeacher = {
+    faculty_record_id: 30,
+    faculty_id: 'FAC-2026-030',
+    role: 'Teacher',
+    position: 'Subject Teacher',
+    coverage_authorized: true,
+  };
+
+  const sections = [
+    { id: 'sec-6a', grade_level: 6, section_name: 'Araneta', adviser_id: 10 },
+    { id: 'sec-6b', grade_level: 6, section_name: 'Bonifacio', adviser_id: 99 },
+    { id: 'sec-7d', grade_level: 7, section_name: 'Diamond', adviser_id: 20 },
+  ];
+  const teacher1Schedules = [{ grade_level: 6, section_name: 'Araneta', subject: 'Mathematics' }];
+  const unrelatedSchedules = [{ grade_level: 7, section_name: 'Diamond', subject: 'Science' }];
+
+  const studentAraneta = { student_record_id: 101, grade_level: 6, section_name: 'Araneta' };
+  const studentAraneta2 = { student_record_id: 102, grade_level: 6, section_name: 'Araneta' };
+  const studentBonifacio = { student_record_id: 103, grade_level: 6, section_name: 'Bonifacio' };
+
+  // Case 1: Taught subject in assigned section -> VIEW + EDIT allowed
+  assert.equal(
+    getTeacherGradeAccess({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Mathematics' }),
+    'edit'
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Mathematics' }),
+    true
+  );
+  assert.equal(
+    canTeacherEditGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Mathematics' }),
+    true
+  );
+
+  // Case 2: Other subject in advisory section -> VIEW allowed, EDIT blocked
+  assert.equal(
+    getTeacherGradeAccess({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Science' }),
+    'view_advisory'
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Science' }),
+    true
+  );
+  assert.equal(
+    canTeacherEditGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, subject: 'Science' }),
+    false
+  );
+  assert.equal(
+    canTeacherEditStudent({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, requireSubject: 'Science' }),
+    false
+  );
+  // Attendance (non-grade) for advisory section still allowed
+  assert.equal(
+    canTeacherEditStudent({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentAraneta, requireSubject: null }),
+    true
+  );
+
+  // Case 3: Other section (Grade 6-Bonifacio) -> HIDDEN (no view, no edit)
+  assert.equal(
+    getTeacherGradeAccess({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentBonifacio, subject: 'Mathematics' }),
+    'hidden'
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentBonifacio, subject: 'Mathematics' }),
+    false
+  );
+  assert.equal(
+    canTeacherEditGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentBonifacio, subject: 'Mathematics' }),
+    false
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: teacher1, teacherSchedules: teacher1Schedules, sectionsList: sections, student: studentBonifacio, subject: null }),
+    false
+  );
+
+  // Case 4: Unrelated teacher (Teacher 2 viewing Grade 6-Araneta) -> HIDDEN (no view, no edit)
+  assert.equal(
+    getTeacherGradeAccess({ profile: unrelatedTeacher, teacherSchedules: unrelatedSchedules, sectionsList: sections, student: studentAraneta, subject: 'Mathematics' }),
+    'hidden'
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: unrelatedTeacher, teacherSchedules: unrelatedSchedules, sectionsList: sections, student: studentAraneta, subject: 'Science' }),
+    false
+  );
+  assert.equal(
+    canTeacherEditGrade({ profile: unrelatedTeacher, teacherSchedules: unrelatedSchedules, sectionsList: sections, student: studentAraneta, subject: 'Mathematics' }),
+    false
+  );
+
+  // Case 5: Active Coverage Authorization -> VIEW + EDIT allowed across sections/subjects
+  assert.equal(
+    getTeacherGradeAccess({ profile: coverageTeacher, teacherSchedules: [], sectionsList: sections, student: studentBonifacio, subject: 'Science' }),
+    'edit'
+  );
+  assert.equal(
+    canTeacherViewGrade({ profile: coverageTeacher, teacherSchedules: [], sectionsList: sections, student: studentBonifacio, subject: 'Science' }),
+    true
+  );
+  assert.equal(
+    canTeacherEditGrade({ profile: coverageTeacher, teacherSchedules: [], sectionsList: sections, student: studentBonifacio, subject: 'Science' }),
+    true
+  );
+
+  // Advisory completeness indicator check
+  const completeness = computeSectionSubjectCompleteness({
+    students: [studentAraneta, studentAraneta2],
+    summaryMap: {
+      101: [{ subject: 'Mathematics', quarter_grade: 90 }, { subject: 'Science', quarter_grade: 88 }],
+      102: [{ subject: 'Mathematics', quarter_grade: 85 }],
+    },
+    subjects: ['Mathematics', 'Science', 'English'],
+    profile: teacher1,
+    teacherSchedules: teacher1Schedules,
+    sectionsList: sections,
+  });
+  const bySubj = new Map(completeness.map(c => [c.subject, c]));
+  assert.equal(bySubj.get('Mathematics').isComplete, true);
+  assert.equal(bySubj.get('Mathematics').canEdit, true);
+  assert.equal(bySubj.get('Science').isComplete, false);
+  assert.equal(bySubj.get('Science').gradedCount, 1);
+  assert.equal(bySubj.get('Science').canEdit, false);
+  assert.equal(bySubj.get('English').status, 'missing');
+
+  // UI enforcement check in TeacherGradesPage
+  const tgCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherGradesPage.jsx'), 'utf8');
+  assert.ok(tgCode.includes('View only (advisory)'), 'TeacherGradesPage must show View only (advisory) label');
+  assert.ok(tgCode.includes('Advisory Grade Completeness'), 'TeacherGradesPage must render Advisory Grade Completeness indicator');
+  assert.ok(tgCode.includes('{isAuthorizedToGrade && ('), 'TeacherGradesPage must hide Save Grades button when view-only');
+});
+
+test('Conflict #4 & #6: FinancePage flags/filters Financial Hold and printed receipts/slips use dynamic school_settings', () => {
+  const finCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'FinancePage.jsx'), 'utf8');
+  assert.ok(finCode.includes('evaluateFinancialHold'), 'FinancePage must compute Financial Hold using evaluateFinancialHold');
+  assert.ok(finCode.includes('On Financial Hold'), 'FinancePage must display and filter On Financial Hold status');
+  assert.ok(!finCode.includes('San Pedro, Laguna'), 'FinancePage must not hardcode San Pedro, Laguna on receipts');
+  assert.ok(!finCode.includes('A.B SIMPSONS ALLIANCE SCHOOL'), 'FinancePage must not hardcode misspelled school name');
+  assert.ok(finCode.includes("from('school_settings')"), 'FinancePage must load school_settings dynamically');
+
+  const enrCode = fs.readFileSync(path.join(rootDir, 'src', 'pages', 'EnrollmentPage.jsx'), 'utf8');
+  assert.ok(enrCode.includes("from('school_settings')"), 'EnrollmentPage must load school_settings dynamically');
+  assert.ok(!enrCode.includes('A.B SIMPSON ALLIANCE SCHOOL, INC'), 'EnrollmentPage must not hardcode school header');
+});
+
+await runTeacherFilteringTests({ testAsync, rootDir });
 
 console.log('----------------------------------------------------');
 console.log(`TOTAL TESTS: ${totalTests}`);
