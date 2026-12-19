@@ -7,24 +7,77 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Dependencies & Build Outputs
 node_modules
 dist
 dist-ssr
 *.local
 
-# Editor directories and files
+# Environment & Local Secrets (keep sanitized .env.example trackable)
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+.wrangler/
+
+# Local Testing Credentials & Auth State
+.auth/
+test-credentials*
+*credentials*.json
+*service-account*.json
+
+# Private Keys & Certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# Local Database Dumps, Backups & Archives
+*.sql.bak
+*.bak
+*.dump
+*.sqlite
+*.sqlite3
+*.db
+backups/
+db-backups/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Student & Financial Data Exports
+*.csv
+*.tsv
+*.xlsx
+*.xls
+exports/
+
+# Generated Engineering Handoff Reports & Packages
+ABSAS-SIMS-Reports/
+*Review-Package*.zip
+Engineering-Report.md
+
+# Local Machine-Specific Workspace Agent Rules
+.agents/rules/engineering-handoff-protocol.md
+
+# Editor & Machine-Specific Temporary Files
 .vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
+Thumbs.db
+Desktop.ini
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-
-.env
-.env.local
-.env.*.local
-node_modules
-dist
+*.tmp
+*.temp
+*.orig
+*~
