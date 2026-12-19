@@ -19,6 +19,7 @@ import {
   buildAuthorizedRosterContext,
   validateAuthorizedStudentSelection,
   resolveAuthoritativeEnrollment,
+  isEnrollmentStatusEligible,
   isStudentInAssignmentScope,
   isAdviserForClass,
   scheduleMatchesClassSubject,
@@ -2839,5 +2840,1032 @@ export async function runTeacherFilteringTests({ testAsync, rootDir }) {
     });
     assert.equal(directSel.ok, true);
     assert.deepEqual(directSel.students.map(s => s.student_record_id), [3]);
+  });
+
+  console.log('----------------------------------------------------');
+  console.log('TEST SUITE 10B: Batch T2.2 — Enrollment Transfer Accuracy (E01–E15)');
+  console.log('----------------------------------------------------');
+
+  await testAsync('E01: Older Diamond enrollment edited after a newer Ruby enrollment does not restore Diamond access', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    // Exact reviewer reproduction: Record A (Diamond, created June 1, updated Sept 1) vs Record B (Ruby, created Aug 1, updated Aug 1)
+    const recA = {
+      id: 'enr-e01-diamond',
+      student_record_id: 901,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Enrolled',
+      created_at: '2026-06-01T08:00:00Z',
+      updated_at: '2026-09-01T14:30:00Z',
+    };
+    const recB = {
+      id: 'enr-e01-ruby',
+      student_record_id: 901,
+      grade_level: 8,
+      section_id: 'sec-26-8r',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Enrolled',
+      created_at: '2026-08-01T08:00:00Z',
+      updated_at: '2026-08-01T08:00:00Z',
+    };
+
+    const resolved = resolveAuthoritativeEnrollment([recA, recB], {
+      isHistoricalYear: false,
+      schoolYearId: fx.sy2026.id,
+    });
+    assert.equal(resolved.ambiguous, false);
+    assert.equal(resolved.eligible, true);
+    assert.equal(resolved.authoritative?.id, 'enr-e01-ruby');
+    assert.equal(resolved.authoritative?.section_id, 'sec-26-8r');
+
+    // End-to-end verification through fetchScopedStudents:
+    // Diamond teacher (regularTeacher) must NOT see student 901; Ruby teacher (crossComboTeacher) MUST see student 901.
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        {
+          student_record_id: 901,
+          student_id: 'SYN-0901',
+          lrn_id: '100000000901',
+          first_name: 'Edited',
+          last_name: 'OldDiamond',
+          grade_level: 8,
+          section_name: 'Ruby',
+          status: 'Active',
+          is_archived: false,
+        },
+      ],
+      enrollments: [...fx.tables.enrollments, recA, recB],
+    };
+
+    const diamondMock = createMockSupabase(tables);
+    const diamondScope = await resolveTeacherAssignmentScope({
+      supabase: diamondMock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+    });
+    const diamondRes = await fetchScopedStudents({
+      supabase: diamondMock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+      assignmentScope: diamondScope,
+      returnResult: true,
+    });
+    assert.equal(diamondRes.ok, true);
+    assert.deepEqual(
+      diamondRes.students.map(s => s.student_record_id),
+      [1, 2],
+      'Editing older Diamond enrollment must NOT restore Diamond access'
+    );
+    const diamondFetchedStuIds = diamondMock.queryLog
+      .filter(q => q.table === 'students')
+      .flatMap(q => q.returnedRows.map(r => r.student_record_id));
+    assert.equal(
+      diamondFetchedStuIds.includes(901),
+      false,
+      'Student 901 profile must never be fetched for Diamond teacher'
+    );
+    // Verify enrollments SELECT projection does not even rely on updated_at
+    const enrSelects = diamondMock.queryLog.filter(q => q.table === 'enrollments');
+    assert.ok(enrSelects.length > 0);
+    for (const q of enrSelects) {
+      assert.equal(
+        String(q.select || '').includes('updated_at'),
+        false,
+        'Enrollment roster query must not depend on updated_at for placement'
+      );
+    }
+
+    const rubyMock = createMockSupabase(tables);
+    const rubyScope = await resolveTeacherAssignmentScope({
+      supabase: rubyMock,
+      profile: fx.crossComboTeacher,
+      currentSy: fx.sy2026,
+    });
+    const rubyRes = await fetchScopedStudents({
+      supabase: rubyMock,
+      profile: fx.crossComboTeacher,
+      currentSy: fx.sy2026,
+      assignmentScope: rubyScope,
+      returnResult: true,
+    });
+    assert.equal(rubyRes.ok, true);
+    assert.equal(
+      rubyRes.students.some(s => s.student_record_id === 901 && s.section_id === 'sec-26-8r'),
+      true,
+      'Ruby teacher must retain legitimate access to transferred student 901'
+    );
+  });
+
+  await testAsync('E02: Newer authoritative placement supersedes older placement per verified lifecycle rules (never ID order)', async () => {
+    // Older row intentionally carries a higher numeric ID and lexicographically larger UUID than the newer row
+    const resolvedByCreated = resolveAuthoritativeEnrollment(
+      [
+        {
+          id: 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+          student_record_id: 902,
+          grade_level: 7,
+          section_id: 'sec-26-7d',
+          school_year_id: 'sy-2026-uuid',
+          enrollment_status: 'Enrolled',
+          created_at: '2026-06-01T08:00:00Z',
+          date_enrolled: '2026-06-01',
+        },
+        {
+          id: '00000000-0000-0000-0000-000000000001',
+          student_record_id: 902,
+          grade_level: 8,
+          section_id: 'sec-26-8r',
+          school_year_id: 'sy-2026-uuid',
+          enrollment_status: 'Enrolled',
+          created_at: '2026-07-20T09:00:00Z',
+          date_enrolled: '2026-07-20',
+        },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(resolvedByCreated.ambiguous, false);
+    assert.equal(resolvedByCreated.eligible, true);
+    assert.equal(resolvedByCreated.authoritative?.section_id, 'sec-26-8r');
+    assert.equal(resolvedByCreated.reason, 'latest_created_at');
+
+    // Legacy fallback: when ALL competing rows lack created_at but ALL have valid date_enrolled
+    const resolvedByDate = resolveAuthoritativeEnrollment(
+      [
+        {
+          id: 9999,
+          student_record_id: 902,
+          grade_level: 7,
+          section_id: 'sec-26-7d',
+          school_year_id: 'sy-2026-uuid',
+          enrollment_status: 'Enrolled',
+          date_enrolled: '2026-06-01',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 1,
+          student_record_id: 902,
+          grade_level: 8,
+          section_id: 'sec-26-8r',
+          school_year_id: 'sy-2026-uuid',
+          enrollment_status: 'Enrolled',
+          date_enrolled: '2026-08-15',
+          updated_at: '2026-08-15T00:00:00Z',
+        },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(resolvedByDate.ambiguous, false);
+    assert.equal(resolvedByDate.eligible, true);
+    assert.equal(resolvedByDate.authoritative?.section_id, 'sec-26-8r');
+    assert.equal(resolvedByDate.reason, 'latest_date_enrolled');
+  });
+
+  await testAsync('E03: Newer authoritative Dropped enrollment prevents access through an older active enrollment', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    const olderActive = {
+      id: 'enr-e03-active',
+      student_record_id: 903,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Enrolled',
+      created_at: '2026-06-01T08:00:00Z',
+      updated_at: '2026-10-05T08:00:00Z', // Later edit on older active row must NOT beat newer Dropped row
+    };
+    const newerDropped = {
+      id: 'enr-e03-dropped',
+      student_record_id: 903,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Dropped',
+      created_at: '2026-07-15T08:00:00Z',
+      updated_at: '2026-07-15T08:00:00Z',
+    };
+
+    const resolved = resolveAuthoritativeEnrollment([olderActive, newerDropped], {
+      schoolYearId: fx.sy2026.id,
+    });
+    assert.equal(resolved.ambiguous, false);
+    assert.equal(resolved.eligible, false);
+    assert.equal(resolved.authoritative?.id, 'enr-e03-dropped');
+
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        { student_record_id: 903, student_id: 'SYN-0903', lrn_id: '100000000903', first_name: 'Withdrawn', last_name: 'Student', grade_level: 7, section_name: 'Diamond', status: 'Active', is_archived: false },
+      ],
+      enrollments: [...fx.tables.enrollments, olderActive, newerDropped],
+    };
+    const mock = createMockSupabase(tables);
+    const scope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const res = await fetchScopedStudents({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: scope, returnResult: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.students.map(s => s.student_record_id), [1, 2]);
+    assert.equal(
+      mock.queryLog.filter(q => q.table === 'students').flatMap(q => q.returnedRows).some(r => r.student_record_id === 903),
+      false,
+      'Dropped student 903 profile must not be fetched'
+    );
+  });
+
+  await testAsync('E04: Transferred-out student is excluded despite an older assigned-section enrollment', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    const olderDiamond = {
+      id: 'enr-e04-diamond',
+      student_record_id: 904,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Enrolled',
+      created_at: '2026-06-01T08:00:00Z',
+      updated_at: '2026-10-01T08:00:00Z',
+    };
+    const newerTransferredOut = {
+      id: 'enr-e04-tout',
+      student_record_id: 904,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Transferred Out',
+      created_at: '2026-08-10T08:00:00Z',
+    };
+
+    const resolved = resolveAuthoritativeEnrollment([olderDiamond, newerTransferredOut], {
+      schoolYearId: fx.sy2026.id,
+    });
+    assert.equal(resolved.ambiguous, false);
+    assert.equal(resolved.eligible, false);
+    assert.equal(resolved.authoritative?.id, 'enr-e04-tout');
+
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        { student_record_id: 904, student_id: 'SYN-0904', lrn_id: '100000000904', first_name: 'Left', last_name: 'School', grade_level: 7, section_name: 'Diamond', status: 'Active', is_archived: false },
+      ],
+      enrollments: [...fx.tables.enrollments, olderDiamond, newerTransferredOut],
+    };
+    const mock = createMockSupabase(tables);
+    const scope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const res = await fetchScopedStudents({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: scope, returnResult: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.students.map(s => s.student_record_id), [1, 2]);
+    assert.equal(
+      mock.queryLog.filter(q => q.table === 'students').flatMap(q => q.returnedRows).some(r => r.student_record_id === 904),
+      false
+    );
+  });
+
+  await testAsync('E05: Ambiguous competing enrollment records fail closed with non-PII ambiguity diagnostics', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        { student_record_id: 905, student_id: 'SYN-0905', lrn_id: '100000000905', first_name: 'SecretName', last_name: 'AmbiguousCase', grade_level: 7, section_name: 'Diamond', status: 'Active', is_archived: false },
+      ],
+      enrollments: [
+        ...fx.tables.enrollments,
+        { id: 'e-905-a', student_record_id: 905, grade_level: 7, section_id: 'sec-26-7d', school_year_id: fx.sy2026.id, enrollment_status: 'Enrolled', created_at: '2026-06-10T08:00:00Z', updated_at: '2026-09-01T08:00:00Z' },
+        { id: 'e-905-b', student_record_id: 905, grade_level: 8, section_id: 'sec-26-8r', school_year_id: fx.sy2026.id, enrollment_status: 'Enrolled', created_at: '2026-06-10T08:00:00Z', updated_at: '2026-06-10T08:00:00Z' },
+      ],
+    };
+    const mock = createMockSupabase(tables);
+    const scope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const res = await fetchScopedStudents({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: scope, returnResult: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.students.map(s => s.student_record_id), [1, 2]);
+    assert.equal(res.ambiguousStudentCount, 1);
+    assert.equal(res.ambiguousReasonCounts?.tied_created_at, 1);
+    // Diagnostic object must never contain PII
+    const diagJson = JSON.stringify(res.ambiguousReasonCounts || {});
+    assert.equal(diagJson.includes('SecretName'), false);
+    assert.equal(diagJson.includes('AmbiguousCase'), false);
+    assert.equal(diagJson.includes('905'), false);
+  });
+
+  await testAsync('E06: Identical timestamps with conflicting sections do not silently select a placement via updated_at or ID', async () => {
+    const tiedCreated = resolveAuthoritativeEnrollment(
+      [
+        { id: 1, student_record_id: 906, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-05T08:00:00Z', updated_at: '2026-09-01T08:00:00Z' },
+        { id: 99999, student_record_id: 906, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-05T08:00:00Z', updated_at: '2026-06-05T08:00:00Z' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(tiedCreated.ambiguous, true);
+    assert.equal(tiedCreated.authoritative, null);
+    assert.equal(tiedCreated.eligible, false);
+    assert.equal(tiedCreated.reason, 'tied_created_at');
+
+    const tiedDateOnly = resolveAuthoritativeEnrollment(
+      [
+        { id: '00000001-0000-0000-0000-000000000001', student_record_id: 906, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-06-05', updated_at: '2026-10-01T00:00:00Z' },
+        { id: 'ffffffff-ffff-ffff-ffff-ffffffffffff', student_record_id: 906, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-06-05', updated_at: '2026-06-05T00:00:00Z' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(tiedDateOnly.ambiguous, true);
+    assert.equal(tiedDateOnly.authoritative, null);
+    assert.equal(tiedDateOnly.eligible, false);
+    assert.equal(tiedDateOnly.reason, 'tied_date_enrolled');
+  });
+
+  await testAsync('E07: Missing chronology, mixed chronology, and contradictory placements fail closed safely', async () => {
+    // 1. Missing created_at and date_enrolled (even with updated_at present!)
+    const updatedOnlyConflict = resolveAuthoritativeEnrollment(
+      [
+        { id: 'm1', student_record_id: 907, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', updated_at: '2026-09-01T08:00:00Z' },
+        { id: 'm2', student_record_id: 907, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', updated_at: '2026-08-01T08:00:00Z' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(updatedOnlyConflict.ambiguous, true);
+    assert.equal(updatedOnlyConflict.authoritative, null);
+    assert.equal(updatedOnlyConflict.eligible, false);
+    assert.equal(updatedOnlyConflict.reason, 'missing_chronology');
+
+    // 2. Mixed chronology: one row has created_at, competing row lacks created_at
+    const mixedChronology = resolveAuthoritativeEnrollment(
+      [
+        { id: 'm3', student_record_id: 907, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z' },
+        { id: 'm4', student_record_id: 907, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-06-01' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(mixedChronology.ambiguous, true);
+    assert.equal(mixedChronology.authoritative, null);
+    assert.equal(mixedChronology.eligible, false);
+    assert.equal(mixedChronology.reason, 'incomplete_chronology');
+
+    // 3. Contradictory chronology: newer created_at carries strictly earlier date_enrolled than competing placement
+    const contradictoryChronology = resolveAuthoritativeEnrollment(
+      [
+        { id: 'm5', student_record_id: 907, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-07-15T08:00:00Z', date_enrolled: '2026-07-15' },
+        { id: 'm6', student_record_id: 907, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-20T08:00:00Z', date_enrolled: '2026-06-01' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(contradictoryChronology.ambiguous, true);
+    assert.equal(contradictoryChronology.authoritative, null);
+    assert.equal(contradictoryChronology.eligible, false);
+    assert.equal(contradictoryChronology.reason, 'contradictory_chronology');
+  });
+
+  await testAsync('E08: Known enrollment status capitalization and whitespace variants behave consistently', async () => {
+    assert.equal(isEnrollmentStatusEligible('  eNrOlLeD  '), true);
+    assert.equal(isEnrollmentStatusEligible('  APPROVED '), true);
+    assert.equal(isEnrollmentStatusEligible('Active'), true);
+    assert.equal(isEnrollmentStatusEligible('  transferred   out  '), false);
+    assert.equal(isEnrollmentStatusEligible('  DrOpPeD '), false);
+    assert.equal(isEnrollmentStatusEligible('  WITHDRAWN '), false);
+    assert.equal(isEnrollmentStatusEligible('  GrAdUaTeD  ', { isHistoricalYear: false }), false);
+    assert.equal(isEnrollmentStatusEligible('  GrAdUaTeD  ', { isHistoricalYear: true }), true);
+
+    // Equivalent duplicate rows differing only in status casing/whitespace do NOT trigger false ambiguity
+    const eqRes = resolveAuthoritativeEnrollment(
+      [
+        { id: 'eq1', student_record_id: 908, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z' },
+        { id: 'eq2', student_record_id: 908, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: '  enrolled  ', created_at: '2026-06-01T08:00:00Z' },
+      ],
+      { schoolYearId: 'sy-2026-uuid' }
+    );
+    assert.equal(eqRes.ambiguous, false);
+    assert.equal(eqRes.eligible, true);
+  });
+
+  await testAsync('E09: Currently graduated student retains legitimate historical enrollment visibility without using current profile placement', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    const tables = {
+      ...fx.tables,
+      // Give regularTeacher a historical 2025-2026 Grade 7 Diamond schedule
+      schedules: [
+        ...fx.tables.schedules,
+        {
+          schedule_id: 9091,
+          faculty_record_id: 101,
+          faculty_id: 101,
+          teacher_name: 'Elena Santos',
+          grade_level: 7,
+          section_id: 'sec-25-7d',
+          section_name: 'Diamond',
+          subject: 'Mathematics',
+          school_year_id: fx.sy2025.id,
+          school_year: fx.sy2025.year_label,
+        },
+      ],
+      students: [
+        ...fx.tables.students,
+        {
+          student_record_id: 909,
+          student_id: 'SYN-0909',
+          lrn_id: '100000000909',
+          first_name: 'Alumni',
+          last_name: 'GraduatedLater',
+          grade_level: 12,
+          section_name: 'Graduated',
+          status: 'Graduated',
+          is_archived: true,
+        },
+      ],
+      enrollments: [
+        ...fx.tables.enrollments,
+        {
+          id: 'e-909-25',
+          student_record_id: 909,
+          grade_level: 7,
+          section_id: 'sec-25-7d',
+          school_year_id: fx.sy2025.id,
+          enrollment_status: 'Graduated',
+          created_at: '2025-06-01T08:00:00Z',
+        },
+      ],
+    };
+
+    const mock = createMockSupabase(tables);
+    // Historical year 2025-2026: MUST retain visibility with historical Grade 7 Diamond placement
+    const scope25 = await resolveTeacherAssignmentScope({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2025,
+      isHistoricalYear: true,
+    });
+    const histRes = await fetchScopedStudents({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2025,
+      isHistoricalYear: true,
+      assignmentScope: scope25,
+      returnResult: true,
+    });
+    assert.equal(histRes.ok, true);
+    const histStu = histRes.students.find(s => s.student_record_id === 909);
+    assert.ok(histStu, 'Graduated student must remain visible in historical school year 2025-2026');
+    assert.equal(histStu.grade_level, 7, 'Must preserve historical grade_level rather than current profile grade 12');
+    assert.equal(histStu.section_name, 'Diamond', 'Must preserve historical section rather than current profile section');
+
+    // Active year 2026-2027: graduated student must NOT leak into active roster
+    const scope26 = await resolveTeacherAssignmentScope({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+      isHistoricalYear: false,
+    });
+    const activeRes = await fetchScopedStudents({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+      isHistoricalYear: false,
+      assignmentScope: scope26,
+      returnResult: true,
+    });
+    assert.equal(activeRes.ok, true);
+    assert.equal(activeRes.students.some(s => s.student_record_id === 909), false);
+  });
+
+  await testAsync('E10: Enrollments from another school year do not influence the selected year placement', async () => {
+    const rows = [
+      {
+        id: 'e-sy26',
+        student_record_id: 910,
+        grade_level: 7,
+        section_id: 'sec-26-7d',
+        school_year_id: 'sy-2026-uuid',
+        enrollment_status: 'Enrolled',
+        created_at: '2026-06-01T08:00:00Z',
+      },
+      // Newer created_at row belonging to a DIFFERENT school year must be ignored when resolving sy-2026-uuid
+      {
+        id: 'e-sy25-late',
+        student_record_id: 910,
+        grade_level: 8,
+        section_id: 'sec-25-8r',
+        school_year_id: 'sy-2025-uuid',
+        enrollment_status: 'Dropped',
+        created_at: '2026-11-01T08:00:00Z',
+      },
+    ];
+    const resolved26 = resolveAuthoritativeEnrollment(rows, {
+      schoolYearId: 'sy-2026-uuid',
+      isHistoricalYear: false,
+    });
+    assert.equal(resolved26.ambiguous, false);
+    assert.equal(resolved26.eligible, true);
+    assert.equal(resolved26.authoritative?.id, 'e-sy26');
+    assert.equal(resolved26.authoritative?.section_id, 'sec-26-7d');
+
+    // Without explicit schoolYearId, mixed school years fail closed rather than mixing years
+    const mixedWithoutFilter = resolveAuthoritativeEnrollment(rows);
+    assert.equal(mixedWithoutFilter.ambiguous, true);
+    assert.equal(mixedWithoutFilter.eligible, false);
+    assert.equal(mixedWithoutFilter.reason, 'mixed_school_years');
+  });
+
+  await testAsync('E11: Ordinary valid single enrollment continues to resolve correctly', async () => {
+    const single = {
+      id: 'e-single-1',
+      student_record_id: 911,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: 'sy-2026-uuid',
+      enrollment_status: 'Enrolled',
+      created_at: '2026-06-02T08:00:00Z',
+    };
+    const res = resolveAuthoritativeEnrollment([single], {
+      schoolYearId: 'sy-2026-uuid',
+      isHistoricalYear: false,
+    });
+    assert.equal(res.ambiguous, false);
+    assert.equal(res.eligible, true);
+    assert.equal(res.authoritative?.id, 'e-single-1');
+    assert.equal(res.reason, 'single_enrollment');
+
+    // Legacy single row without created_at (only updated_at) still resolves cleanly when unambiguous
+    const singleLegacy = {
+      id: 'e-single-legacy',
+      student_record_id: 911,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: 'sy-2026-uuid',
+      enrollment_status: 'Enrolled',
+      updated_at: '2026-06-02T08:00:00Z',
+    };
+    const resLegacy = resolveAuthoritativeEnrollment([singleLegacy], {
+      schoolYearId: 'sy-2026-uuid',
+      isHistoricalYear: false,
+    });
+    assert.equal(resLegacy.ambiguous, false);
+    assert.equal(resLegacy.eligible, true);
+    assert.equal(resLegacy.authoritative?.id, 'e-single-legacy');
+  });
+
+  await testAsync('E12: Students with unresolved placement are excluded BEFORE protected student data is requested', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    // Section contains ONLY one student whose placement is unresolved -> ZERO students table queries may run
+    const tablesOnlyAmbiguous = {
+      ...fx.tables,
+      students: [
+        {
+          student_record_id: 912,
+          student_id: 'SYN-0912',
+          lrn_id: '100000000912',
+          first_name: 'Protected',
+          last_name: 'PiiNeverFetched',
+          grade_level: 7,
+          section_name: 'Diamond',
+          email: 'protected.912@example.test',
+          guardian_contact: '09000000912',
+          status: 'Active',
+          is_archived: false,
+        },
+      ],
+      enrollments: [
+        { id: 'e-912-a', student_record_id: 912, grade_level: 7, section_id: 'sec-26-7d', school_year_id: fx.sy2026.id, enrollment_status: 'Enrolled', created_at: '2026-06-05T08:00:00Z' },
+        { id: 'e-912-b', student_record_id: 912, grade_level: 8, section_id: 'sec-26-8r', school_year_id: fx.sy2026.id, enrollment_status: 'Enrolled', created_at: '2026-06-05T08:00:00Z' },
+      ],
+    };
+
+    const mock = createMockSupabase(tablesOnlyAmbiguous);
+    const scope = await resolveTeacherAssignmentScope({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+    });
+    const res = await fetchScopedStudents({
+      supabase: mock,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+      assignmentScope: scope,
+      includeFullProfile: true,
+      returnResult: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.students, []);
+    assert.equal(res.ambiguousStudentCount, 1);
+    assert.equal(
+      mock.queryLog.filter(q => q.table === 'students').length,
+      0,
+      'ZERO students queries may execute when every candidate student has unresolved placement'
+    );
+
+    // Mixed section (valid students 1, 2 + ambiguous student 912): students query .in() filter must NOT even request 912
+    const tablesMixed = {
+      ...fx.tables,
+      students: [...fx.tables.students, tablesOnlyAmbiguous.students[0]],
+      enrollments: [...fx.tables.enrollments, ...tablesOnlyAmbiguous.enrollments],
+    };
+    const mockMixed = createMockSupabase(tablesMixed);
+    const scopeMixed = await resolveTeacherAssignmentScope({ supabase: mockMixed, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const resMixed = await fetchScopedStudents({
+      supabase: mockMixed,
+      profile: fx.regularTeacher,
+      currentSy: fx.sy2026,
+      assignmentScope: scopeMixed,
+      returnResult: true,
+    });
+    assert.equal(resMixed.ok, true);
+    assert.deepEqual(resMixed.students.map(s => s.student_record_id), [1, 2]);
+    const studentQueries = mockMixed.queryLog.filter(q => q.table === 'students');
+    assert.equal(studentQueries.length, 1);
+    const requestedStuIds = studentQueries.flatMap(q =>
+      q.filters.filter(f => f.op === 'in' && f.col === 'student_record_id').flatMap(f => f.vals)
+    );
+    assert.equal(requestedStuIds.includes(912), false, 'Ambiguous student 912 must not even be requested in students query filter');
+  });
+
+  await testAsync('E13: Authoritative re-enrollment after legitimate withdrawal grants access only to the new placement', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    // EnrollmentPage One Section Limit allows creating a new Enrolled row in the same S.Y. after Dropped/Transferred Out
+    const withdrawnDiamond = {
+      id: 'e-913-dropped',
+      student_record_id: 913,
+      grade_level: 7,
+      section_id: 'sec-26-7d',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Dropped',
+      created_at: '2026-06-01T08:00:00Z',
+      updated_at: '2026-10-15T08:00:00Z', // Later admin note edit on old Dropped row must not override re-enrollment
+    };
+    const reEnrolledRuby = {
+      id: 'e-913-reenrolled',
+      student_record_id: 913,
+      grade_level: 8,
+      section_id: 'sec-26-8r',
+      school_year_id: fx.sy2026.id,
+      enrollment_status: 'Enrolled',
+      enrollment_type: 'Returnee',
+      created_at: '2026-09-01T08:00:00Z',
+    };
+
+    const resolved = resolveAuthoritativeEnrollment([withdrawnDiamond, reEnrolledRuby], {
+      schoolYearId: fx.sy2026.id,
+    });
+    assert.equal(resolved.ambiguous, false);
+    assert.equal(resolved.eligible, true);
+    assert.equal(resolved.authoritative?.id, 'e-913-reenrolled');
+    assert.equal(resolved.authoritative?.section_id, 'sec-26-8r');
+
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        { student_record_id: 913, student_id: 'SYN-0913', lrn_id: '100000000913', first_name: 'Returning', last_name: 'Learner', grade_level: 8, section_name: 'Ruby', status: 'Active', is_archived: false },
+      ],
+      enrollments: [...fx.tables.enrollments, withdrawnDiamond, reEnrolledRuby],
+    };
+
+    // Previous withdrawn section teacher (Diamond) must NOT see student 913
+    const mockDiamond = createMockSupabase(tables);
+    const scopeDiamond = await resolveTeacherAssignmentScope({ supabase: mockDiamond, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const resDiamond = await fetchScopedStudents({ supabase: mockDiamond, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: scopeDiamond, returnResult: true });
+    assert.equal(resDiamond.students.some(s => s.student_record_id === 913), false);
+
+    // New re-enrolled section teacher (Ruby / crossComboTeacher) MUST see student 913
+    const mockRuby = createMockSupabase(tables);
+    const scopeRuby = await resolveTeacherAssignmentScope({ supabase: mockRuby, profile: fx.crossComboTeacher, currentSy: fx.sy2026 });
+    const resRuby = await fetchScopedStudents({ supabase: mockRuby, profile: fx.crossComboTeacher, currentSy: fx.sy2026, assignmentScope: scopeRuby, returnResult: true });
+    assert.equal(resRuby.students.some(s => s.student_record_id === 913 && s.section_id === 'sec-26-8r'), true);
+  });
+
+  await testAsync('E14: Unknown or missing enrollment status does not silently expand authorization', async () => {
+    const invalidStatuses = [null, undefined, '', '   ', 'Pending', 'Suspended', 'UnknownLegacy', 'On Hold'];
+    for (const badStatus of invalidStatuses) {
+      assert.equal(
+        isEnrollmentStatusEligible(badStatus, { isHistoricalYear: false }),
+        false,
+        `Status ${JSON.stringify(badStatus)} must NOT be eligible in active year`
+      );
+      assert.equal(
+        isEnrollmentStatusEligible(badStatus, { isHistoricalYear: true }),
+        false,
+        `Status ${JSON.stringify(badStatus)} must NOT be eligible in historical year`
+      );
+      const res = resolveAuthoritativeEnrollment(
+        [
+          {
+            id: 'e-bad-status',
+            student_record_id: 914,
+            grade_level: 7,
+            section_id: 'sec-26-7d',
+            school_year_id: 'sy-2026-uuid',
+            enrollment_status: badStatus,
+            created_at: '2026-06-05T08:00:00Z',
+          },
+        ],
+        { schoolYearId: 'sy-2026-uuid' }
+      );
+      assert.equal(res.eligible, false, `Single row with status ${JSON.stringify(badStatus)} must fail closed`);
+    }
+
+    // End-to-end check: student with missing or unknown status in Diamond must NOT appear in roster or fetch students table
+    const fx = buildSyntheticSchoolFixture();
+    const tables = {
+      ...fx.tables,
+      students: [
+        ...fx.tables.students,
+        { student_record_id: 914, student_id: 'SYN-0914', lrn_id: '100000000914', first_name: 'NullStatus', last_name: 'Student', grade_level: 7, section_name: 'Diamond', status: 'Active', is_archived: false },
+        { student_record_id: 915, student_id: 'SYN-0915', lrn_id: '100000000915', first_name: 'UnknownStatus', last_name: 'Student', grade_level: 7, section_name: 'Diamond', status: 'Active', is_archived: false },
+      ],
+      enrollments: [
+        ...fx.tables.enrollments,
+        { id: 'e-914', student_record_id: 914, grade_level: 7, section_id: 'sec-26-7d', school_year_id: fx.sy2026.id, enrollment_status: null, created_at: '2026-06-05T08:00:00Z' },
+        { id: 'e-915', student_record_id: 915, grade_level: 7, section_id: 'sec-26-7d', school_year_id: fx.sy2026.id, enrollment_status: 'Pending', created_at: '2026-06-05T08:00:00Z' },
+      ],
+    };
+    const mock = createMockSupabase(tables);
+    const scope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const res = await fetchScopedStudents({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: scope, returnResult: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.students.map(s => s.student_record_id), [1, 2]);
+    const fetchedIds = mock.queryLog.filter(q => q.table === 'students').flatMap(q => q.returnedRows.map(r => r.student_record_id));
+    assert.equal(fetchedIds.includes(914), false);
+    assert.equal(fetchedIds.includes(915), false);
+  });
+
+  await testAsync('E15: Existing teaching, advisory, and elevated-access rules remain unchanged', async () => {
+    const fx = buildSyntheticSchoolFixture();
+    const mock = createMockSupabase(fx.tables);
+
+    // 1. Regular subject teacher: edit taught subject in Diamond, hidden elsewhere
+    const regScope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026 });
+    const regRoster = await fetchScopedStudents({ supabase: mock, profile: fx.regularTeacher, currentSy: fx.sy2026, assignmentScope: regScope, returnResult: true });
+    assert.deepEqual(regRoster.students.map(s => s.student_record_id), [1, 2]);
+    assert.equal(getTeacherGradeAccess({ profile: fx.regularTeacher, assignmentScope: regScope, student: regRoster.students[0], subject: 'Mathematics' }), 'edit');
+    assert.equal(getTeacherGradeAccess({ profile: fx.regularTeacher, assignmentScope: regScope, student: regRoster.students[0], subject: 'English' }), 'hidden');
+
+    // 2. Class adviser: edit taught subject (Mathematics) in Araneta, view-only other subjects (English) in Araneta, hidden outside Araneta
+    const advScope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.adviserTeacher, currentSy: fx.sy2026 });
+    const advRoster = await fetchScopedStudents({ supabase: mock, profile: fx.adviserTeacher, currentSy: fx.sy2026, assignmentScope: advScope, returnResult: true });
+    assert.deepEqual(advRoster.students.map(s => s.student_record_id), [5]);
+    assert.equal(getTeacherGradeAccess({ profile: fx.adviserTeacher, assignmentScope: advScope, student: advRoster.students[0], subject: 'Mathematics' }), 'edit');
+    assert.equal(getTeacherGradeAccess({ profile: fx.adviserTeacher, assignmentScope: advScope, student: advRoster.students[0], subject: 'English' }), 'view_advisory');
+    assert.equal(getTeacherGradeAccess({ profile: fx.adviserTeacher, assignmentScope: advScope, student: regRoster.students[0], subject: 'Mathematics' }), 'hidden');
+
+    // 3. Elevated coverage-authorized teacher: full S.Y. active roster + edit access
+    const covScope = await resolveTeacherAssignmentScope({ supabase: mock, profile: fx.coverageTeacher, currentSy: fx.sy2026 });
+    const covRoster = await fetchScopedStudents({ supabase: mock, profile: fx.coverageTeacher, currentSy: fx.sy2026, assignmentScope: covScope, returnResult: true });
+    assert.deepEqual(covRoster.students.map(s => s.student_record_id).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6]);
+    assert.equal(getTeacherGradeAccess({ profile: fx.coverageTeacher, assignmentScope: covScope, student: covRoster.students[0], subject: 'Physics' }), 'edit');
+  });
+
+  console.log('----------------------------------------------------');
+  console.log('TEST SUITE 10C: Batch T2.2.1 — Deterministic Enrollment Resolution (E16–E20)');
+  console.log('----------------------------------------------------');
+
+  function getPermutations(items) {
+    if (items.length <= 1) return [items.slice()];
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const rest = items.slice(0, i).concat(items.slice(i + 1));
+      for (const sub of getPermutations(rest)) {
+        out.push([items[i], ...sub]);
+      }
+    }
+    return out;
+  }
+
+  function decisionKey(res) {
+    return {
+      eligible: res.eligible,
+      ambiguous: res.ambiguous,
+      sectionId: res.authoritative?.section_id ?? null,
+      gradeLevel: res.authoritative?.grade_level ?? null,
+      reason: res.reason,
+    };
+  }
+
+  await testAsync('E16: All six permutations of the three-row conflicting-date_enrolled scenario produce identical authorization decisions', async () => {
+    const recA = {
+      id: 'enr-e16-a',
+      student_record_id: 916,
+      grade_level: 7,
+      section_id: 'sec-26-7d', // Diamond
+      school_year_id: 'sy-2026-uuid',
+      enrollment_status: 'Enrolled',
+      created_at: '2026-06-01T08:00:00Z',
+      date_enrolled: '2026-07-01',
+    };
+    const recB = {
+      id: 'enr-e16-b',
+      student_record_id: 916,
+      grade_level: 8,
+      section_id: 'sec-26-8r', // Ruby
+      school_year_id: 'sy-2026-uuid',
+      enrollment_status: 'Enrolled',
+      created_at: '2026-08-01T08:00:00Z',
+      date_enrolled: '2026-06-15',
+    };
+    const recC = {
+      id: 'enr-e16-c',
+      student_record_id: 916,
+      grade_level: 8,
+      section_id: 'sec-26-8r', // Ruby
+      school_year_id: 'sy-2026-uuid',
+      enrollment_status: 'Enrolled',
+      created_at: '2026-08-01T08:00:00Z',
+      date_enrolled: '2026-08-01',
+    };
+
+    const perms = getPermutations([recA, recB, recC]);
+    assert.equal(perms.length, 6);
+    const expected = {
+      eligible: false,
+      ambiguous: true,
+      sectionId: null,
+      gradeLevel: null,
+      reason: 'contradictory_chronology',
+    };
+    for (const perm of perms) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), expected, 'Every permutation must fail closed identically');
+    }
+
+    // Also verify variant where one equally recent candidate omits date_enrolled while another contradicts A
+    const recCNoDate = { ...recC, id: 'enr-e16-c-nodate', date_enrolled: null };
+    for (const perm of getPermutations([recA, recB, recCNoDate])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), expected, 'Missing date_enrolled on one top row must not mask contradiction on sibling top row');
+    }
+
+    // End-to-end check through fetchScopedStudents for both [A, B, C] and [A, C, B]: neither Diamond nor Ruby sees 916
+    const fx = buildSyntheticSchoolFixture();
+    for (const order of [[recA, recB, recC], [recA, recC, recB]]) {
+      const tables = {
+        ...fx.tables,
+        students: [
+          ...fx.tables.students,
+          { student_record_id: 916, student_id: 'SYN-0916', lrn_id: '100000000916', first_name: 'Order', last_name: 'Invariant', grade_level: 8, section_name: 'Ruby', status: 'Active', is_archived: false },
+        ],
+        enrollments: [...fx.tables.enrollments, ...order],
+      };
+      for (const teacher of [fx.regularTeacher, fx.crossComboTeacher]) {
+        const mock = createMockSupabase(tables);
+        const scope = await resolveTeacherAssignmentScope({ supabase: mock, profile: teacher, currentSy: fx.sy2026 });
+        const rosterRes = await fetchScopedStudents({ supabase: mock, profile: teacher, currentSy: fx.sy2026, assignmentScope: scope, returnResult: true });
+        assert.equal(rosterRes.ok, true);
+        assert.equal(rosterRes.students.some(s => s.student_record_id === 916), false, 'Ambiguous 916 must be excluded regardless of input order');
+        assert.equal(rosterRes.ambiguousStudentCount, 1);
+        assert.equal(rosterRes.ambiguousReasonCounts?.contradictory_chronology, 1);
+      }
+    }
+  });
+
+  await testAsync('E17: Duplicate equivalent enrollment rows remain eligible without depending on input ordering', async () => {
+    // Case 1: Pure equivalent duplicate rows differing in whitespace/casing, created_at, and date_enrolled
+    const dup1 = { id: 'dup-1', student_record_id: 917, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z', date_enrolled: '2026-06-01' };
+    const dup2 = { id: 'dup-2', student_record_id: 917, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: '  enrolled ', created_at: '2026-06-05T08:00:00Z', date_enrolled: '2026-06-05' };
+    const dup3 = { id: 'dup-3', student_record_id: 917, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'ENROLLED', created_at: '2026-06-05T08:00:00Z', date_enrolled: '2026-06-04' };
+
+    const expectedPure = {
+      eligible: true,
+      ambiguous: false,
+      sectionId: 'sec-26-7d',
+      gradeLevel: 7,
+      reason: 'equivalent_enrollments',
+    };
+    for (const perm of getPermutations([dup1, dup2, dup3])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), expectedPure);
+    }
+
+    // Case 2: Older Diamond row superseded by TWO equally recent Ruby rows where NEITHER contradicts Diamond's date_enrolled
+    const oldDiamond = { id: 'e17-a', student_record_id: 917, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z', date_enrolled: '2026-06-01' };
+    const ruby1 = { id: 'e17-b', student_record_id: 917, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z', date_enrolled: '2026-07-15' };
+    const ruby2 = { id: 'e17-c', student_record_id: 917, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z', date_enrolled: '2026-08-01' };
+
+    const expectedRuby = {
+      eligible: true,
+      ambiguous: false,
+      sectionId: 'sec-26-8r',
+      gradeLevel: 8,
+      reason: 'latest_created_at',
+    };
+    for (const perm of getPermutations([oldDiamond, ruby1, ruby2])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), expectedRuby);
+    }
+  });
+
+  await testAsync('E18: Conflicting equally recent enrollment rows remain safely blocked across all permutations', async () => {
+    // Tied created_at across competing sections Diamond vs Ruby plus an older row (with differing updated_at & IDs)
+    const older = { id: '00000001-0000-0000-0000-000000000001', student_record_id: 918, grade_level: 7, section_id: 'sec-26-7e', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z', updated_at: '2026-10-01T08:00:00Z' };
+    const tieDiamond = { id: 'ffffffff-ffff-ffff-ffff-ffffffffffff', student_record_id: 918, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z', updated_at: '2026-09-15T08:00:00Z' };
+    const tieRuby = { id: '00000002-0000-0000-0000-000000000002', student_record_id: 918, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z', updated_at: '2026-08-01T08:00:00Z' };
+
+    const expectedTie = {
+      eligible: false,
+      ambiguous: true,
+      sectionId: null,
+      gradeLevel: null,
+      reason: 'tied_created_at',
+    };
+    for (const perm of getPermutations([older, tieDiamond, tieRuby])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), expectedTie);
+    }
+
+    // Tied date_enrolled (all lacking created_at) across competing sections
+    const dateTie1 = { id: 'dt-1', student_record_id: 918, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-08-01', updated_at: '2026-09-01T00:00:00Z' };
+    const dateTie2 = { id: 'dt-2', student_record_id: 918, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-08-01', updated_at: '2026-08-01T00:00:00Z' };
+    const dateOlder = { id: 'dt-0', student_record_id: 918, grade_level: 7, section_id: 'sec-26-7e', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', date_enrolled: '2026-06-01' };
+
+    for (const perm of getPermutations([dateOlder, dateTie1, dateTie2])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), {
+        eligible: false,
+        ambiguous: true,
+        sectionId: null,
+        gradeLevel: null,
+        reason: 'tied_date_enrolled',
+      });
+    }
+  });
+
+  await testAsync('E19: Reordering mixed active, transferred, and dropped records cannot change authorization', async () => {
+    // Lifecycle 1: Active Diamond (June) -> Transferred to Ruby (July) -> Dropped in Ruby (August), with old Diamond later updated_at
+    const s1ActiveDiamond = { id: 'm1-a', student_record_id: 919, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z', date_enrolled: '2026-06-01', updated_at: '2026-10-01T08:00:00Z' };
+    const s1RubyTransfer = { id: 'm1-b', student_record_id: 919, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-07-01T08:00:00Z', date_enrolled: '2026-07-01' };
+    const s1Dropped = { id: 'm1-c', student_record_id: 919, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Dropped', created_at: '2026-08-01T08:00:00Z', date_enrolled: '2026-08-01' };
+
+    for (const perm of getPermutations([s1ActiveDiamond, s1RubyTransfer, s1Dropped])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), {
+        eligible: false,
+        ambiguous: false,
+        sectionId: 'sec-26-8r',
+        gradeLevel: 8,
+        reason: 'ineligible_or_unknown_status',
+      });
+    }
+
+    // Lifecycle 2: Active Diamond (June) -> Dropped (July) -> Authoritative Re-enrollment in Ruby (August)
+    const s2Diamond = { id: 'm2-a', student_record_id: 920, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-01T08:00:00Z', date_enrolled: '2026-06-01', updated_at: '2026-11-01T08:00:00Z' };
+    const s2Dropped = { id: 'm2-b', student_record_id: 920, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Dropped', created_at: '2026-07-01T08:00:00Z', date_enrolled: '2026-07-01', updated_at: '2026-11-02T08:00:00Z' };
+    const s2ReEnrolledRuby = { id: 'm2-c', student_record_id: 920, grade_level: 8, section_id: 'sec-26-8r', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-08-01T08:00:00Z', date_enrolled: '2026-08-01' };
+
+    for (const perm of getPermutations([s2Diamond, s2Dropped, s2ReEnrolledRuby])) {
+      const res = resolveAuthoritativeEnrollment(perm, { schoolYearId: 'sy-2026-uuid' });
+      assert.deepEqual(decisionKey(res), {
+        eligible: true,
+        ambiguous: false,
+        sectionId: 'sec-26-8r',
+        gradeLevel: 8,
+        reason: 'latest_created_at',
+      });
+    }
+  });
+
+  await testAsync('E20: Existing normal single-enrollment behavior remains unchanged', async () => {
+    const validEnrolled = resolveAuthoritativeEnrollment(
+      [{ id: 's-1', student_record_id: 921, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Enrolled', created_at: '2026-06-05T08:00:00Z', date_enrolled: '2026-06-05' }],
+      { schoolYearId: 'sy-2026-uuid', isHistoricalYear: false }
+    );
+    assert.deepEqual(decisionKey(validEnrolled), {
+      eligible: true,
+      ambiguous: false,
+      sectionId: 'sec-26-7d',
+      gradeLevel: 7,
+      reason: 'single_enrollment',
+    });
+
+    const historicalGrad = resolveAuthoritativeEnrollment(
+      [{ id: 's-2', student_record_id: 922, grade_level: 7, section_id: 'sec-25-7d', school_year_id: 'sy-2025-uuid', enrollment_status: 'Graduated', created_at: '2025-06-05T08:00:00Z', date_enrolled: '2025-06-05' }],
+      { schoolYearId: 'sy-2025-uuid', isHistoricalYear: true }
+    );
+    assert.deepEqual(decisionKey(historicalGrad), {
+      eligible: true,
+      ambiguous: false,
+      sectionId: 'sec-25-7d',
+      gradeLevel: 7,
+      reason: 'single_enrollment',
+    });
+
+    const singleDropped = resolveAuthoritativeEnrollment(
+      [{ id: 's-3', student_record_id: 923, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Dropped', created_at: '2026-06-05T08:00:00Z' }],
+      { schoolYearId: 'sy-2026-uuid', isHistoricalYear: false }
+    );
+    assert.deepEqual(decisionKey(singleDropped), {
+      eligible: false,
+      ambiguous: false,
+      sectionId: 'sec-26-7d',
+      gradeLevel: 7,
+      reason: 'ineligible_or_unknown_status',
+    });
+
+    const singleUnknown = resolveAuthoritativeEnrollment(
+      [{ id: 's-4', student_record_id: 924, grade_level: 7, section_id: 'sec-26-7d', school_year_id: 'sy-2026-uuid', enrollment_status: 'Pending', created_at: '2026-06-05T08:00:00Z' }],
+      { schoolYearId: 'sy-2026-uuid', isHistoricalYear: false }
+    );
+    assert.deepEqual(decisionKey(singleUnknown), {
+      eligible: false,
+      ambiguous: false,
+      sectionId: 'sec-26-7d',
+      gradeLevel: 7,
+      reason: 'ineligible_or_unknown_status',
+    });
   });
 }

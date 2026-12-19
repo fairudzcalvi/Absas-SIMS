@@ -48,6 +48,7 @@ import {
   getRoleDocLabel,
 } from '../lib/roles.js';
 import { runTeacherFilteringTests } from './teacher-filtering.mjs';
+import { runTeacherWriteIntegrityTests } from './teacher-write-integrity.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -136,12 +137,28 @@ test('Historical Banner warning is integrated into Dashboard and Teacher Layouts
 test('TeacherGradesPage isolates data and enforces read-only mode for historical school years', () => {
   const gradesPath = path.join(rootDir, 'src', 'pages', 'teacher', 'TeacherGradesPage.jsx');
   const code = fs.readFileSync(gradesPath, 'utf8');
+  const guardsPath = path.join(rootDir, 'src', 'utils', 'teacherMutationGuards.js');
+  const guardsCode = fs.readFileSync(guardsPath, 'utf8');
 
   assert.ok(code.includes('currentSy'), 'Must compute currentSy');
   assert.ok(code.includes('school_year_id'), 'Must query or store school_year_id');
   assert.ok(code.includes('isHistoricalYear'), 'Must check isHistoricalYear');
   assert.ok(code.includes('setGradingLocked(true)'), 'Must lock grades for historical years');
-  assert.ok(code.includes('onConflict: \'student_record_id,subject,quarter,school_year\''), 'Must have multi-year upsert conflict resolution');
+  assert.ok(code.includes('saveTeacherGrades('), 'Must delegate grade writes to saveTeacherGrades');
+  assert.ok(
+    guardsCode.includes("GRADE_MUTATION_STRATEGY = 'identity-preserving-update-insert-only'"),
+    'Must use identity-preserving targeted update + insert-only strategy for grades'
+  );
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.ok(
+    !stripComments(code).includes('.upsert(') && !stripComments(guardsCode).includes('.upsert('),
+    'Grade writes must not use text-label or non-school-year upsert'
+  );
+  assert.ok(
+    !code.includes("onConflict: 'student_record_id,subject,quarter'") &&
+      !guardsCode.includes("'student_record_id,subject,quarter'"),
+    'Must not downgrade to non-school-year conflict target'
+  );
 });
 
 test('StudentGradesPage isolates grades to selectedSchoolYear', () => {
@@ -1107,6 +1124,7 @@ test('Conflict #4 & #6: FinancePage flags/filters Financial Hold and printed rec
 });
 
 await runTeacherFilteringTests({ testAsync, rootDir });
+await runTeacherWriteIntegrityTests({ testAsync, rootDir });
 
 console.log('----------------------------------------------------');
 console.log(`TOTAL TESTS: ${totalTests}`);

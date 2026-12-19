@@ -19,7 +19,22 @@ const EXCLUDED_STUDENT_STATUSES = [
   'graduated',
 ];
 
+const ELIGIBLE_ACTIVE_ENROLLMENT_STATUSES = new Set([
+  'enrolled',
+  'approved',
+  'active',
+]);
+
+const ELIGIBLE_HISTORICAL_ENROLLMENT_STATUSES = new Set([
+  'enrolled',
+  'approved',
+  'active',
+  'graduated',
+  'completed',
+]);
+
 const INELIGIBLE_ENROLLMENT_STATUSES = new Set([
+  'pending',
   'dropped',
   'transferred',
   'transferred out',
@@ -72,18 +87,26 @@ function normalizeFacultyCodeValue(value) {
 }
 
 function normalizeEnrollmentStatus(status) {
-  return String(status || '')
+  if (status === null || status === undefined) return '';
+  return String(status)
     .trim()
     .toLowerCase()
     .replace(/\s+/g, ' ');
 }
 
-function isEnrollmentStatusEligible(status, { isHistoricalYear = false } = {}) {
-  const norm = normalizeEnrollmentStatus(status || 'Enrolled');
-  if (!norm) return true;
+/**
+ * Explicit allowlist for documented enrollment lifecycle statuses.
+ * - Normalizes case and repeated whitespace.
+ * - Fails closed for missing, blank, pending, terminated, or unrecognized statuses.
+ * - Permits `Graduated` / `Completed` ONLY when viewing a historical school year.
+ */
+export function isEnrollmentStatusEligible(status, { isHistoricalYear = false } = {}) {
+  const norm = normalizeEnrollmentStatus(status);
+  if (!norm) return false;
   if (INELIGIBLE_ENROLLMENT_STATUSES.has(norm)) return false;
-  if (!isHistoricalYear && norm === 'graduated') return false;
-  return true;
+  return isHistoricalYear
+    ? ELIGIBLE_HISTORICAL_ENROLLMENT_STATUSES.has(norm)
+    : ELIGIBLE_ACTIVE_ENROLLMENT_STATUSES.has(norm);
 }
 
 /**
@@ -1642,83 +1665,236 @@ function parseIsoTimestampMs(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function getEnrollmentChronologyMs(row) {
-  const updatedMs = parseIsoTimestampMs(row?.updated_at);
-  const createdMs = parseIsoTimestampMs(row?.created_at);
-  if (updatedMs !== null && createdMs !== null) {
-    return Math.max(updatedMs, createdMs);
+const ISO_CALENDAR_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T|\s)/;
+
+function parseIsoCalendarDay(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const str = String(value).trim();
+  const match = ISO_CALENDAR_DAY_RE.exec(str);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
   }
-  if (updatedMs !== null) return updatedMs;
-  if (createdMs !== null) return createdMs;
-  return parseIsoTimestampMs(row?.date_enrolled);
+  return `${match[1]}-${match[2]}-${match[3]}`;
 }
 
 /**
  * Resolve the single authoritative enrollment record for one student within one school year.
- * - Uses lifecycle timestamps (`updated_at`, `created_at`, `date_enrolled`), never arbitrary UUID order.
- * - Excludes students whose competing latest enrollments have identical/unknown chronology
- *   and disagree on placement (`section_id`, `grade_level`) or eligibility (`enrollment_status`).
+ *
+ * Lifecycle rules grounded in ABSAS-SIMS schema & enrollment code:
+ * - Filters strictly to `schoolYearId` when provided (enrollments from another S.Y. never influence placement).
+ * - NEVER uses `updated_at` alone as proof of current student placement: unrelated admin/trigger edits
+ *   (e.g. section grade cascades, scholarship or remarks edits) bump `updated_at` on older rows.
+ * - NEVER uses arbitrary UUID `id` or numeric ID ordering to break ties or infer chronology.
+ * - Uses immutable creation timestamp (`created_at`) as primary placement chronology; falls back to
+ *   `date_enrolled` ONLY when all competing rows lack `created_at` and all carry valid `date_enrolled`.
+ * - Fails closed (`ambiguous: true`, `authoritative: null`, `eligible: false`) with a non-PII diagnostic
+ *   `reason` whenever competing placements/statuses have tied timestamps, missing/mixed chronology,
+ *   contradictory `created_at` vs. `date_enrolled` ordering, or mixed school years.
+ * - Validates `enrollment_status` against an explicit normalized allowlist (unknown/missing fails closed).
  */
-export function resolveAuthoritativeEnrollment(rows = [], { isHistoricalYear = false } = {}) {
-  const list = (rows ?? []).filter(Boolean);
+export function resolveAuthoritativeEnrollment(
+  rows = [],
+  { isHistoricalYear = false, schoolYearId = null } = {}
+) {
+  let list = (rows ?? []).filter(r => r && typeof r === 'object');
+  const targetSyId =
+    schoolYearId !== null && schoolYearId !== undefined ? String(schoolYearId).trim() : '';
+
+  if (targetSyId) {
+    list = list.filter(r => String(r.school_year_id ?? '').trim() === targetSyId);
+  } else {
+    const distinctSyIds = new Set(
+      list.map(r => String(r.school_year_id ?? '').trim()).filter(Boolean)
+    );
+    if (distinctSyIds.size > 1) {
+      return {
+        authoritative: null,
+        eligible: false,
+        ambiguous: true,
+        reason: 'mixed_school_years',
+      };
+    }
+  }
+
   if (list.length === 0) {
-    return { authoritative: null, eligible: false, ambiguous: false };
+    return {
+      authoritative: null,
+      eligible: false,
+      ambiguous: false,
+      reason: 'no_enrollment',
+    };
   }
 
   const signature = r =>
-    `${String(r.section_id ?? '').trim()}|${Number(r.grade_level || 0)}|${normalizeEnrollmentStatus(r.enrollment_status || 'Enrolled')}`;
+    `${String(r.section_id ?? '').trim()}|${Number(r.grade_level || 0)}|${normalizeEnrollmentStatus(r.enrollment_status)}`;
 
   if (list.length === 1) {
     const only = list[0];
+    const eligible = isEnrollmentStatusEligible(only.enrollment_status, { isHistoricalYear });
     return {
       authoritative: only,
-      eligible: isEnrollmentStatusEligible(only.enrollment_status, { isHistoricalYear }),
+      eligible,
       ambiguous: false,
+      reason: eligible ? 'single_enrollment' : 'ineligible_or_unknown_status',
     };
   }
 
   const annotated = list.map(row => ({
     row,
-    ts: getEnrollmentChronologyMs(row),
+    sig: signature(row),
+    createdMs: parseIsoTimestampMs(row.created_at),
+    enrolledDay: parseIsoCalendarDay(row.date_enrolled),
   }));
 
-  if (annotated.some(item => item.ts === null)) {
-    const distinctSigs = new Set(list.map(signature));
-    if (distinctSigs.size > 1) {
-      return { authoritative: null, eligible: false, ambiguous: true };
-    }
-    const chosen = list[0];
+  // Harmless exact duplicates agreeing on (section_id, grade_level, normalized enrollment_status)
+  const distinctAllSigs = new Set(annotated.map(item => item.sig));
+  if (distinctAllSigs.size === 1) {
+    const pickEquivalent = items =>
+      items.reduce((best, cur) => {
+        const bestCreated = best.createdMs ?? -Infinity;
+        const curCreated = cur.createdMs ?? -Infinity;
+        if (curCreated !== bestCreated) return curCreated > bestCreated ? cur : best;
+        const bestDay = best.enrolledDay ?? '';
+        const curDay = cur.enrolledDay ?? '';
+        if (curDay !== bestDay) return curDay > bestDay ? cur : best;
+        return best;
+      });
+    const chosen = pickEquivalent(annotated).row;
+    const eligible = isEnrollmentStatusEligible(chosen.enrollment_status, { isHistoricalYear });
     return {
       authoritative: chosen,
-      eligible: isEnrollmentStatusEligible(chosen.enrollment_status, { isHistoricalYear }),
+      eligible,
       ambiguous: false,
+      reason: eligible ? 'equivalent_enrollments' : 'ineligible_or_unknown_status',
     };
   }
 
-  let maxTs = -Infinity;
-  for (const item of annotated) {
-    if (item.ts > maxTs) maxTs = item.ts;
-  }
+  // Competing placements/statuses exist: establish reliable chronology WITHOUT updated_at or IDs
+  const allHaveCreated = annotated.every(item => item.createdMs !== null);
+  const someHaveCreated = annotated.some(item => item.createdMs !== null);
 
-  const topRows = annotated.filter(item => item.ts === maxTs).map(item => item.row);
-  if (topRows.length > 1) {
-    const distinctSigs = new Set(topRows.map(signature));
-    if (distinctSigs.size > 1) {
-      // Competing placements at identical timestamp -> fail closed (exclude ambiguous student)
-      return { authoritative: null, eligible: false, ambiguous: true };
+  if (allHaveCreated) {
+    let maxCreatedMs = -Infinity;
+    for (const item of annotated) {
+      if (item.createdMs > maxCreatedMs) maxCreatedMs = item.createdMs;
     }
+
+    const topItems = annotated.filter(item => item.createdMs === maxCreatedMs);
+    const topSigs = new Set(topItems.map(item => item.sig));
+    if (topSigs.size > 1) {
+      return {
+        authoritative: null,
+        eligible: false,
+        ambiguous: true,
+        reason: 'tied_created_at',
+      };
+    }
+
+    const topSig = topItems[0].sig;
+
+    // Evaluate ALL equally recent latest-created candidate records against ALL competing placements
+    // so input ordering can never hide contradictory effective-date evidence.
+    let maxCompetingEnrolledDay = '';
+    for (const item of annotated) {
+      if (item.sig === topSig) continue;
+      if (item.enrolledDay && item.enrolledDay > maxCompetingEnrolledDay) {
+        maxCompetingEnrolledDay = item.enrolledDay;
+      }
+    }
+
+    if (maxCompetingEnrolledDay) {
+      for (const topItem of topItems) {
+        if (topItem.enrolledDay && maxCompetingEnrolledDay > topItem.enrolledDay) {
+          return {
+            authoritative: null,
+            eligible: false,
+            ambiguous: true,
+            reason: 'contradictory_chronology',
+          };
+        }
+      }
+    }
+
+    // All remaining topItems share identical (section_id, grade_level, normalized enrollment_status)
+    // and have no effective-date contradiction against competing placements; pick deterministically by date_enrolled.
+    const chosenItem = topItems.reduce((best, cur) => {
+      const bestDay = best.enrolledDay ?? '';
+      const curDay = cur.enrolledDay ?? '';
+      return curDay > bestDay ? cur : best;
+    });
+
+    const eligible = isEnrollmentStatusEligible(chosenItem.row.enrollment_status, {
+      isHistoricalYear,
+    });
+    return {
+      authoritative: chosenItem.row,
+      eligible,
+      ambiguous: false,
+      reason: eligible ? 'latest_created_at' : 'ineligible_or_unknown_status',
+    };
   }
 
-  const chosen = topRows[0];
+  if (someHaveCreated) {
+    // Mixed created_at availability across competing placements -> cannot compare reliably
+    return {
+      authoritative: null,
+      eligible: false,
+      ambiguous: true,
+      reason: 'incomplete_chronology',
+    };
+  }
+
+  // Fallback ONLY when every competing row lacks created_at and every row has a valid date_enrolled
+  const allHaveEnrolledDay = annotated.every(item => item.enrolledDay !== null);
+  if (allHaveEnrolledDay) {
+    let maxDay = '';
+    for (const item of annotated) {
+      if (item.enrolledDay > maxDay) maxDay = item.enrolledDay;
+    }
+
+    const topItems = annotated.filter(item => item.enrolledDay === maxDay);
+    if (topItems.length > 1) {
+      const topSigs = new Set(topItems.map(item => item.sig));
+      if (topSigs.size > 1) {
+        return {
+          authoritative: null,
+          eligible: false,
+          ambiguous: true,
+          reason: 'tied_date_enrolled',
+        };
+      }
+    }
+
+    const chosen = topItems[0].row;
+    const eligible = isEnrollmentStatusEligible(chosen.enrollment_status, { isHistoricalYear });
+    return {
+      authoritative: chosen,
+      eligible,
+      ambiguous: false,
+      reason: eligible ? 'latest_date_enrolled' : 'ineligible_or_unknown_status',
+    };
+  }
+
   return {
-    authoritative: chosen,
-    eligible: isEnrollmentStatusEligible(chosen.enrollment_status, { isHistoricalYear }),
-    ambiguous: false,
+    authoritative: null,
+    eligible: false,
+    ambiguous: true,
+    reason: 'missing_chronology',
   };
 }
 
 const ENROLLMENT_SELECT_FULL =
-  'id, student_record_id, grade_level, section_id, enrollment_status, school_year_id, created_at, updated_at, date_enrolled';
+  'id, student_record_id, grade_level, section_id, enrollment_status, school_year_id, created_at, date_enrolled';
 const ENROLLMENT_SELECT_MINIMAL =
   'id, student_record_id, grade_level, section_id, enrollment_status, school_year_id, created_at';
 
@@ -1735,8 +1911,8 @@ async function fetchEnrollmentRowsPaginated(supabase, applyFilters, { pageSize =
     { pageSize }
   );
 
-  // Targeted compatibility fallback ONLY when optional lifecycle columns are absent
-  if (res.error && isSpecificMissingColumnError(res.error, ['updated_at', 'date_enrolled'])) {
+  // Targeted compatibility fallback ONLY when optional date_enrolled column is absent
+  if (res.error && isSpecificMissingColumnError(res.error, ['date_enrolled'])) {
     res = await fetchAllPaginated(
       () =>
         applyFilters(
@@ -1780,10 +1956,23 @@ export async function fetchScopedStudents({
     ok,
     students,
     error = null,
-    { truncated = false, rosterContext = null, ambiguousStudentCount = 0 } = {}
+    {
+      truncated = false,
+      rosterContext = null,
+      ambiguousStudentCount = 0,
+      ambiguousReasonCounts = {},
+    } = {}
   ) =>
     returnResult
-      ? { ok, students, rosterContext, error, truncated, ambiguousStudentCount }
+      ? {
+          ok,
+          students,
+          rosterContext,
+          error,
+          truncated,
+          ambiguousStudentCount,
+          ambiguousReasonCounts,
+        }
       : students;
 
   if (!supabase) {
@@ -1888,7 +2077,7 @@ export async function fetchScopedStudents({
       if (candRes.truncated) truncated = true;
       for (const row of candRes.data ?? []) {
         if (row.student_record_id == null) continue;
-        if (row.school_year_id && String(row.school_year_id).trim() !== sy.id) continue;
+        if (String(row.school_year_id ?? '').trim() !== sy.id) continue;
         candidateIds.add(row.student_record_id);
       }
     }
@@ -1936,7 +2125,7 @@ export async function fetchScopedStudents({
   const rowsByStu = new Map();
   for (const e of authoritativeEnrRows) {
     if (e.student_record_id == null) continue;
-    if (e.school_year_id && String(e.school_year_id).trim() !== sy.id) continue;
+    if (String(e.school_year_id ?? '').trim() !== sy.id) continue;
     const key = String(e.student_record_id);
     if (!rowsByStu.has(key)) rowsByStu.set(key, []);
     rowsByStu.get(key).push(e);
@@ -1944,11 +2133,17 @@ export async function fetchScopedStudents({
 
   const activeEnrs = [];
   let ambiguousStudentCount = 0;
+  const ambiguousReasonCounts = {};
 
   for (const stuEnrs of rowsByStu.values()) {
-    const resolved = resolveAuthoritativeEnrollment(stuEnrs, { isHistoricalYear });
+    const resolved = resolveAuthoritativeEnrollment(stuEnrs, {
+      isHistoricalYear,
+      schoolYearId: sy.id,
+    });
     if (resolved.ambiguous) {
       ambiguousStudentCount += 1;
+      const reasonKey = resolved.reason || 'ambiguous_enrollment';
+      ambiguousReasonCounts[reasonKey] = (ambiguousReasonCounts[reasonKey] || 0) + 1;
       continue;
     }
     if (!resolved.authoritative || !resolved.eligible) continue;
@@ -1971,6 +2166,7 @@ export async function fetchScopedStudents({
       truncated,
       rosterContext: emptyRosterCtx,
       ambiguousStudentCount,
+      ambiguousReasonCounts,
     });
   }
 
@@ -2019,7 +2215,7 @@ export async function fetchScopedStudents({
         section_id: resolvedSecId,
         section_name: resolvedSecName,
         section_key: makeSectionKey(resolvedGrade, resolvedSecName),
-        enrollment_status: e.enrollment_status || 'Enrolled',
+        enrollment_status: String(e.enrollment_status ?? '').trim(),
       };
 
       if (!isHistoricalYear) {
@@ -2067,6 +2263,7 @@ export async function fetchScopedStudents({
     truncated,
     rosterContext,
     ambiguousStudentCount,
+    ambiguousReasonCounts,
   });
 }
 

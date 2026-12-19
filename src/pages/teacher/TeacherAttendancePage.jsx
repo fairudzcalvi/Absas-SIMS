@@ -18,6 +18,13 @@ import {
   canTeacherEditStudent,
   parseSectionFilterToken,
 } from '../../utils/teacherRoster';
+import {
+  MUTATION_OUTCOMES,
+  createMutationSubmissionGuard,
+  buildAttendanceMutationContextKey,
+  validateAttendanceDateForSchoolYear,
+  saveTeacherAttendance,
+} from '../../utils/teacherMutationGuards';
 
 /* ── Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoAttendance() {
@@ -48,7 +55,7 @@ function IcoCalendar() {
 const STATUS_OPTIONS = ['Present', 'Absent', 'Late', 'Excused'];
 
 const STATUS_COLORS = {
-  present: '#28a745', absent: '#dc3545', late: '#ffc107', excused: '#17a2b8',
+  present: '#28a745', absent: '#dc3545', late: '#ffc107', excused: '#17a2b8', unmarked: '#64748b',
 };
 
 function todayISO() {
@@ -92,17 +99,27 @@ export default function TeacherAttendancePage() {
   });
   const [attState, setAttState] = useState({
     key: '',
-    map: {},
+    status: 'idle',
+    existingMap: {},
+    draftMap: {},
     error: '',
     compatWarning: '',
   });
+  const [reloadTick, setReloadTick] = useState(0);
 
-  const [saving, setSaving]       = useState(false);
-  const [saved, setSaved]         = useState(false);
-  const [saveError, setSaveError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState({
+    key: '',
+    saved: false,
+    error: '',
+    needsReload: false,
+  });
 
-  const rosterTrackerRef = useRef(createLatestRequestTracker());
-  const attTrackerRef    = useRef(createLatestRequestTracker());
+  const rosterTrackerRef  = useRef(createLatestRequestTracker());
+  const attTrackerRef     = useRef(createLatestRequestTracker());
+  const saveGuardRef      = useRef(createMutationSubmissionGuard());
+  const saveContextKeyRef = useRef('');
+  const savedTimerRef     = useRef(null);
 
   const teacherKey =
     profile?.faculty_record_id ?? profile?.faculty_id ?? profile?.email ?? '';
@@ -231,19 +248,26 @@ export default function TeacherAttendancePage() {
     [authorizedRosterIds]
   );
 
+  const dateValidation = useMemo(
+    () => (syInfo.id ? validateAttendanceDateForSchoolYear(date, syInfo) : { ok: false, code: 'MISSING_SCHOOL_YEAR_ID', message: '' }),
+    [date, syInfo]
+  );
+
   const shouldLoadAttendance = Boolean(
     contextKey &&
       isCurrentRoster &&
       assignmentScope?.ok &&
       rosterContext &&
       date &&
+      dateValidation.ok &&
       authorizedRosterIds.length > 0
   );
   const attKey = shouldLoadAttendance
-    ? `${contextKey}|${date}|${authorizedRosterIdsKey}`
+    ? `${contextKey}|${date}|${authorizedRosterIdsKey}|${reloadTick}`
     : '';
 
   // 2. Load attendance strictly for authorized student IDs, selected date, and selected school year
+  // Never fabricates Present for unmarked students or after a failed/incomplete fetch.
   useEffect(() => {
     const tracker = attTrackerRef.current;
     const reqId = tracker.next();
@@ -269,32 +293,40 @@ export default function TeacherAttendancePage() {
         if (!res.ok) {
           setAttState({
             key: attKey,
-            map: {},
-            error: res.error?.message || 'Failed to load attendance from database.',
+            status: 'error',
+            existingMap: {},
+            draftMap: {},
+            error: 'Attendance data could not be verified.',
             compatWarning: res.compatibilityWarning || '',
           });
           return;
         }
-        const map = {};
+        const existingMap = {};
         for (const r of res.data ?? []) {
-          map[r.student_record_id] = r.status;
-        }
-        for (const id of authorizedRosterIds) {
-          if (!map[id]) map[id] = 'Present';
+          if (!r || r.student_record_id == null || !r.status) continue;
+          existingMap[r.student_record_id] = {
+            status: r.status,
+            school_year_id: r.school_year_id ?? null,
+            school_year: r.school_year ?? null,
+          };
         }
         setAttState({
           key: attKey,
-          map,
+          status: 'loaded',
+          existingMap,
+          draftMap: {},
           error: '',
           compatWarning: res.compatibilityWarning || '',
         });
       })
-      .catch(err => {
+      .catch(() => {
         if (!tracker.isCurrent(reqId)) return;
         setAttState({
           key: attKey,
-          map: {},
-          error: err?.message || 'Failed to load attendance from database.',
+          status: 'error',
+          existingMap: {},
+          draftMap: {},
+          error: 'Attendance data could not be verified.',
           compatWarning: '',
         });
       });
@@ -305,13 +337,60 @@ export default function TeacherAttendancePage() {
   }, [supabase, profile, currentSy, isHistoricalYear, assignmentScope, rosterContext, authorizedRosterIds, date, attKey]);
 
   const isCurrentAtt = Boolean(attKey) && attState.key === attKey;
-  const attendance = useMemo(
-    () => (isCurrentAtt ? attState.map : {}),
-    [isCurrentAtt, attState.map]
+  const existingAttMap = useMemo(
+    () => (isCurrentAtt && attState.status === 'loaded' ? attState.existingMap : {}),
+    [isCurrentAtt, attState.status, attState.existingMap]
+  );
+  const draftAttMap = useMemo(
+    () => (isCurrentAtt && attState.status === 'loaded' ? attState.draftMap : {}),
+    [isCurrentAtt, attState.status, attState.draftMap]
   );
   const attError = isCurrentAtt ? attState.error : '';
   const compatWarning = isCurrentAtt ? attState.compatWarning : '';
   const attLoading = shouldLoadAttendance && !isCurrentAtt;
+  const attendanceLoadState = useMemo(
+    () => ({
+      status: !shouldLoadAttendance
+        ? 'idle'
+        : !isCurrentAtt
+          ? 'loading'
+          : attState.status,
+      key: attKey,
+    }),
+    [shouldLoadAttendance, isCurrentAtt, attState.status, attKey]
+  );
+
+  const saveContextKey = buildAttendanceMutationContextKey({
+    profile,
+    currentSy,
+    isHistoricalYear,
+    gradeFilter,
+    sectionFilter,
+    date,
+  });
+
+  useEffect(() => {
+    saveContextKeyRef.current = saveContextKey;
+    saveGuardRef.current.invalidate();
+    if (savedTimerRef.current) {
+      clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+    return () => {
+      if (savedTimerRef.current) {
+        clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, [saveContextKey]);
+
+  const saved = saveFeedback.key === saveContextKey && saveFeedback.saved;
+  const saveError = saveFeedback.key === saveContextKey ? saveFeedback.error : '';
+  const needsReload = saveFeedback.key === saveContextKey && saveFeedback.needsReload;
+
+  function clearSaveFeedback() {
+    setSaveFeedback({ key: saveContextKey, saved: false, error: '', needsReload: false });
+  }
 
   const teacherSchedules = useMemo(
     () => (assignmentScope?.ok ? assignmentScope.teacherSchedules : []),
@@ -354,64 +433,158 @@ export default function TeacherAttendancePage() {
   }, [scopedStudents, assignmentScope]);
 
   const authorizedCount = authorizedStudentIds.size;
-  const isAuthorizedToRecord = authorizedCount > 0 && !loadError && !attError;
+  const isAuthorizedToRecord =
+    authorizedCount > 0 &&
+    !loadError &&
+    !attError &&
+    attendanceLoadState.status === 'loaded' &&
+    dateValidation.ok;
+
+  const unmarkedEditableStudents = useMemo(() => {
+    if (attendanceLoadState.status !== 'loaded') return [];
+    return scopedStudents.filter(s => {
+      if (!authorizedStudentIds.has(s.student_record_id)) return false;
+      const id = s.student_record_id;
+      return !draftAttMap[id] && !existingAttMap[id]?.status;
+    });
+  }, [attendanceLoadState.status, scopedStudents, authorizedStudentIds, draftAttMap, existingAttMap]);
+
+  function markAllUnmarkedPresent() {
+    if (isHistoricalYear || !isAuthorizedToRecord || unmarkedEditableStudents.length === 0) return;
+    clearSaveFeedback();
+    setAttState(prev => {
+      if (prev.key !== attKey || prev.status !== 'loaded') return prev;
+      const nextDraft = { ...prev.draftMap };
+      for (const s of unmarkedEditableStudents) {
+        if (!nextDraft[s.student_record_id] && !prev.existingMap[s.student_record_id]?.status) {
+          nextDraft[s.student_record_id] = 'Present';
+        }
+      }
+      return { ...prev, draftMap: nextDraft };
+    });
+  }
 
   async function handleSave() {
     if (scopedStudents.length === 0) return;
-    if (!date) {
-      setSaveError('Please select a valid date before saving attendance.');
-      return;
-    }
-    if (!syInfo.valid) {
-      setSaveError('Selected school year is not resolved yet. Please try again.');
-      return;
-    }
+    if (saveGuardRef.current.isInFlight()) return;
+
+    const submittedCtx = saveContextKey;
+    const submittedAttKey = attKey;
+    saveContextKeyRef.current = submittedCtx;
+
     if (isHistoricalYear) {
-      alert(`Attendance cannot be modified for archived S.Y. ${currentSy?.year_label}.`);
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'This school year is read-only.',
+        needsReload: false,
+      });
       return;
     }
+
+    if (attendanceLoadState.status !== 'loaded') {
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'Attendance data could not be verified.',
+        needsReload: false,
+      });
+      return;
+    }
+
     const targetStudents = scopedStudents.filter(
       s => authorizedStudentIds.has(s.student_record_id) && isStudentAccessibleInRoster(rosterStudents, s)
     );
     if (targetStudents.length === 0) {
-      alert('Attendance recording is restricted to assigned class teachers or advisers.');
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'You are not authorized to record attendance for this class.',
+        needsReload: false,
+      });
+      return;
+    }
+
+    const recordsToSave = [];
+    for (const s of targetStudents) {
+      const id = s.student_record_id;
+      if (draftAttMap[id]) {
+        recordsToSave.push({ student_record_id: id, status: draftAttMap[id], source: 'explicit' });
+      } else if (existingAttMap[id]?.status) {
+        recordsToSave.push({ student_record_id: id, status: existingAttMap[id].status, source: 'existing' });
+      }
+    }
+
+    if (recordsToSave.length === 0) {
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'Mark attendance for at least one student before saving.',
+        needsReload: false,
+      });
       return;
     }
 
     setSaving(true);
-    setSaved(false);
-    setSaveError('');
+    setSaveFeedback({ key: submittedCtx, saved: false, error: '', needsReload: false });
+
     try {
-      const rowsWithSy = targetStudents.map(s => ({
-        student_record_id: s.student_record_id,
+      const result = await saveTeacherAttendance({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+        assignmentScope,
+        rosterContext,
         date,
-        status: attendance[s.student_record_id] ?? 'Present',
-        school_year_id: syInfo.id || null,
-        school_year: syInfo.yearLabel || null,
-      }));
+        attendanceLoadState,
+        records: recordsToSave,
+        submissionGuard: saveGuardRef.current,
+        getContextKey: () => saveContextKeyRef.current,
+      });
 
-      let { error: finalError } = await supabase
-        .from('attendance')
-        .upsert(rowsWithSy, { onConflict: 'student_record_id,date' });
-
-      if (finalError && /column|schema cache|42703/i.test(finalError.message || '')) {
-        const baseRows = rowsWithSy.map(({ student_record_id, date: d, status }) => ({
-          student_record_id,
-          date: d,
-          status,
-        }));
-        const fbRes = await supabase
-          .from('attendance')
-          .upsert(baseRows, { onConflict: 'student_record_id,date' });
-        finalError = fbRes.error;
+      if (result.code === 'DUPLICATE_SUBMISSION') {
+        return;
       }
 
-      if (finalError) throw finalError;
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2500);
-    } catch (err) {
-      console.error('Error saving attendance:', err);
-      setSaveError(err?.message || 'Failed to save attendance to database.');
+      if (result.savedRecords.length > 0 && !result.staleContext) {
+        setAttState(prev => {
+          if (prev.key !== submittedAttKey) return prev;
+          const nextExisting = { ...prev.existingMap };
+          const nextDraft = { ...prev.draftMap };
+          for (const rec of result.savedRecords) {
+            if (!rec || rec.student_record_id == null) continue;
+            nextExisting[rec.student_record_id] = {
+              status: rec.status,
+              school_year_id: rec.school_year_id ?? syInfo.id,
+              school_year: rec.school_year ?? syInfo.yearLabel,
+            };
+            delete nextDraft[rec.student_record_id];
+          }
+          return { ...prev, existingMap: nextExisting, draftMap: nextDraft };
+        });
+      }
+
+      if (result.staleContext || saveContextKeyRef.current !== submittedCtx) {
+        return;
+      }
+
+      if (result.ok && result.outcome === MUTATION_OUTCOMES.SUCCESS) {
+        setSaveFeedback({ key: submittedCtx, saved: true, error: '', needsReload: false });
+        if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = setTimeout(() => {
+          if (saveContextKeyRef.current === submittedCtx) {
+            setSaveFeedback(prev => (prev.key === submittedCtx ? { ...prev, saved: false } : prev));
+          }
+        }, 2500);
+      } else {
+        setSaveFeedback({
+          key: submittedCtx,
+          saved: false,
+          error: result.message || 'Some records could not be saved.',
+          needsReload: Boolean(result.needsReload),
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -420,17 +593,24 @@ export default function TeacherAttendancePage() {
   const counts = useMemo(
     () =>
       scopedStudents.reduce((acc, s) => {
-        const st = (attendance[s.student_record_id] ?? 'Present').toLowerCase();
-        acc[st] = (acc[st] ?? 0) + 1;
+        const id = s.student_record_id;
+        const resolved = draftAttMap[id] || existingAttMap[id]?.status || '';
+        const key = resolved ? resolved.toLowerCase() : 'unmarked';
+        acc[key] = (acc[key] ?? 0) + 1;
         return acc;
       }, {}),
-    [scopedStudents, attendance]
+    [scopedStudents, draftAttMap, existingAttMap]
   );
 
   const displayedStudents = useMemo(() => {
     if (!statusFilter) return scopedStudents;
-    return scopedStudents.filter(s => (attendance[s.student_record_id] ?? 'Present') === statusFilter);
-  }, [scopedStudents, attendance, statusFilter]);
+    return scopedStudents.filter(s => {
+      const id = s.student_record_id;
+      const resolved = draftAttMap[id] || existingAttMap[id]?.status || '';
+      if (statusFilter === '__unmarked__') return !resolved;
+      return resolved === statusFilter;
+    });
+  }, [scopedStudents, draftAttMap, existingAttMap, statusFilter]);
 
   const { section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
   const hasFilters = Boolean(gradeFilter || sectionFilter || statusFilter || search.trim());
@@ -557,8 +737,7 @@ export default function TeacherAttendancePage() {
                 value={date}
                 onChange={e => {
                   setDate(e.target.value);
-                  setSaveError('');
-                  setSaved(false);
+                  clearSaveFeedback();
                 }}
                 style={{ width: '100%' }}
               />
@@ -623,6 +802,7 @@ export default function TeacherAttendancePage() {
                 {STATUS_OPTIONS.map(opt => (
                   <option key={opt} value={opt}>{opt}</option>
                 ))}
+                <option value="__unmarked__">Unmarked</option>
               </select>
             </div>
 
@@ -690,6 +870,12 @@ export default function TeacherAttendancePage() {
             )}
           </div>
 
+          {date && syInfo.id && !dateValidation.ok && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fffbeb', border: '1px solid #fde68a', borderLeft: '4px solid #d97706', borderRadius: '6px', color: '#92400e', fontSize: '13px', fontWeight: '600' }}>
+              {dateValidation.message || 'Please select a valid attendance date within the active school year.'}
+            </div>
+          )}
+
           {loadError && (
             <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
               Unable to load attendance roster: {loadError}
@@ -697,8 +883,18 @@ export default function TeacherAttendancePage() {
           )}
 
           {attError && (
-            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
-              Unable to load attendance records: {attError}
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+              <span>{attError}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  clearSaveFeedback();
+                  setReloadTick(t => t + 1);
+                }}
+              >
+                Retry Loading
+              </button>
             </div>
           )}
 
@@ -711,7 +907,9 @@ export default function TeacherAttendancePage() {
           {loading ? (
             <p className="empty-message">Loading students...</p>
           ) : loadError || attError ? (
-            <p className="empty-message">Attendance data could not be loaded. Please try refreshing.</p>
+            <p className="empty-message">Attendance data could not be verified. Please try refreshing.</p>
+          ) : !dateValidation.ok ? (
+            <p className="empty-message">{dateValidation.message || 'Please select a valid attendance date.'}</p>
           ) : noAssignedClasses ? (
             <p className="empty-message">{NO_ASSIGNED_CLASSES_MESSAGE}</p>
           ) : displayedStudents.length === 0 ? (
@@ -735,10 +933,16 @@ export default function TeacherAttendancePage() {
                   </thead>
                   <tbody>
                     {displayedStudents.map((s, i) => {
-                      const status = attendance[s.student_record_id] ?? 'Present';
-                      const canEditRow = !isHistoricalYear && authorizedStudentIds.has(s.student_record_id);
+                      const stuId = s.student_record_id;
+                      const draftStatus = draftAttMap[stuId] || '';
+                      const existingStatus = existingAttMap[stuId]?.status || '';
+                      const status = draftStatus || existingStatus;
+                      const canEditRow =
+                        !isHistoricalYear && authorizedStudentIds.has(stuId) &&
+                        attendanceLoadState.status === 'loaded' &&
+                        dateValidation.ok;
                       return (
-                        <tr key={s.student_record_id}>
+                        <tr key={stuId}>
                           <td style={{ color: '#888', width: '36px' }}>{i + 1}</td>
                           <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
                           <td style={{ fontWeight: '600' }}>{s.first_name} {s.last_name}</td>
@@ -765,17 +969,17 @@ export default function TeacherAttendancePage() {
                                   disabled={!canEditRow}
                                   onClick={() => {
                                     if (!canEditRow) return;
-                                    const nextStatus = status === opt ? 'Present' : opt;
-                                    setSaveError('');
-                                    setSaved(false);
-                                    setAttState(prev => ({
-                                      ...prev,
-                                      key: attKey,
-                                      map: {
-                                        ...(prev.key === attKey ? prev.map : attendance),
-                                        [s.student_record_id]: nextStatus,
-                                      },
-                                    }));
+                                    clearSaveFeedback();
+                                    setAttState(prev => {
+                                      if (prev.key !== attKey || prev.status !== 'loaded') return prev;
+                                      return {
+                                        ...prev,
+                                        draftMap: {
+                                          ...prev.draftMap,
+                                          [stuId]: opt,
+                                        },
+                                      };
+                                    });
                                   }}
                                   onMouseEnter={(e) => {
                                     if (canEditRow && status !== opt) {
@@ -805,6 +1009,11 @@ export default function TeacherAttendancePage() {
                                   {opt}
                                 </button>
                               ))}
+                              {!status && (
+                                <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b', marginLeft: '4px' }}>
+                                  Unmarked
+                                </span>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -814,17 +1023,43 @@ export default function TeacherAttendancePage() {
                 </table>
               </div>
               {saveError && (
-                <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
-                  Error saving attendance: {saveError}
+                <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                  <span>{saveError}</span>
+                  {needsReload && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        clearSaveFeedback();
+                        setReloadTick(t => t + 1);
+                      }}
+                    >
+                      Reload Records
+                    </button>
+                  )}
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
                 {isHistoricalYear && (
                   <span style={{ fontSize: '13px', color: '#856404', fontWeight: '600' }}>
-                    Read-Only (Archived School Year)
+                    This school year is read-only.
                   </span>
                 )}
-                <button className="btn btn-primary" onClick={handleSave} disabled={saving || isHistoricalYear || !isAuthorizedToRecord || !date}>
+                {!isHistoricalYear && isAuthorizedToRecord && unmarkedEditableStudents.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={markAllUnmarkedPresent}
+                    disabled={saving || needsReload}
+                  >
+                    Mark Unmarked Present ({unmarkedEditableStudents.length})
+                  </button>
+                )}
+                <button
+                  className="btn btn-primary"
+                  onClick={handleSave}
+                  disabled={saving || isHistoricalYear || !isAuthorizedToRecord || !date || !dateValidation.ok || needsReload}
+                >
                   <IcoSave />{' '}
                   {isHistoricalYear
                     ? 'Locked (Archived S.Y.)'
