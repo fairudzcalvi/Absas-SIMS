@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Outlet, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { PORTAL_ROLES, ROLE_HOME } from '../lib/roles';
 import StudentSidebar from './StudentSidebar';
 import MobileNavbar from './MobileNavbar';
 
@@ -24,9 +25,9 @@ export default function StudentLayout() {
   }
 
   if (!session || isPasswordRecovery) return <Navigate to="/login" replace />;
-  if (role === 'admin')   return <Navigate to="/dashboard" replace />;
-  if (role === 'teacher') return <Navigate to="/teacher" replace />;
-  if (role !== 'student') return <Navigate to="/login" replace />;
+  if (role === PORTAL_ROLES.ADMIN)   return <Navigate to={ROLE_HOME[PORTAL_ROLES.ADMIN]} replace />;
+  if (role === PORTAL_ROLES.TEACHER) return <Navigate to={ROLE_HOME[PORTAL_ROLES.TEACHER]} replace />;
+  if (role !== PORTAL_ROLES.STUDENT) return <Navigate to="/login" replace />;
 
   return (
     <div className="dashboard-page">

@@ -1,5 +1,6 @@
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { getAdminDisplayRole } from '../lib/roles';
 import logo from '../assets/logo.png';
 import SchoolYearSelector from './SchoolYearSelector';
 
@@ -128,7 +129,7 @@ const NAV_ITEMS = [
 export default function Sidebar({ isOpen = false, onClose }) {
   const { logout, profile } = useAuth();
   const adminName = profile?.full_name || profile?.username || 'System Administrator';
-  const adminRole = profile?.account_type || 'Administrator';
+  const adminRole = getAdminDisplayRole(profile);
 
   return (
     <aside className={`sidebar ${isOpen ? 'active' : ''}`}>

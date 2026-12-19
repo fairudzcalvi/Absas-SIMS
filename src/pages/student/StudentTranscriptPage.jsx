@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
+import { logDbError } from '../../lib/supabaseClient';
 import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
@@ -63,7 +64,15 @@ export default function StudentTranscriptPage() {
           trQuery = trQuery.eq('school_year', currentSy.year_label);
         }
 
-        const [{ data: g }, { data: t }, { data: subjs }, snap, { data: finRows }, { data: schList }, feesData] = await Promise.all([
+        const [
+          { data: g, error: gErr },
+          { data: t, error: tErr },
+          { data: subjs, error: subjsErr },
+          snap,
+          { data: finRows, error: finErr },
+          { data: schList, error: schErr },
+          feesData,
+        ] = await Promise.all([
           gQuery,
           trQuery.maybeSingle(),
           supabase
@@ -79,16 +88,23 @@ export default function StudentTranscriptPage() {
           fetchFeeMatrix(supabase),
         ]);
 
+        if (gErr) logDbError('StudentTranscriptPage.grades', gErr);
+        if (tErr) logDbError('StudentTranscriptPage.transcripts', tErr);
+        if (subjsErr) logDbError('StudentTranscriptPage.subjects', subjsErr);
+        if (finErr) logDbError('StudentTranscriptPage.student_finances', finErr);
+        if (schErr) logDbError('StudentTranscriptPage.scholarships', schErr);
+
         if (ignore) return;
         const subReg = await fetchSubjectRegistry(supabase, subjs ?? []);
         const syDbSubjects = filterSubjectsForSy(subjs ?? [], subReg, currentSy);
 
         if (currentSy?.id) {
-          const { data: qData } = await supabase
+          const { data: qData, error: qErr } = await supabase
             .from('quarters')
             .select('*')
             .eq('school_year_id', currentSy.id)
             .order('quarter_number', { ascending: true });
+          if (qErr) logDbError('StudentTranscriptPage.quarters', qErr);
           if (!ignore && qData && qData.length > 0) {
             const keys = qData.map(q => `${q.quarter_number}Q`);
             const labels = {};
@@ -102,7 +118,7 @@ export default function StudentTranscriptPage() {
 
         const finRow =
           (finRows ?? []).find(
-            f => (currentSy?.id && f.school_year_id === currentSy.id) || (currentSy?.year_label && f.school_year === currentSy.year_label)
+            f => (currentSy?.id && f.school_year_id && String(f.school_year_id) === String(currentSy.id)) || (currentSy?.year_label && f.school_year === currentSy.year_label)
           ) ||
           (!isHistoricalYear ? (finRows ?? []).find(f => !f.school_year_id && !f.school_year) : null) ||
           null;
@@ -111,23 +127,35 @@ export default function StudentTranscriptPage() {
         const priSch = (schList ?? []).find(sc => String(sc.id) === String(priSchId)) || null;
         const secSch = (schList ?? []).find(sc => String(sc.id) === String(secSchId)) || null;
 
+        const hasRecordInSy = Boolean(snap?.enrolled || finRow || (g && g.length > 0) || t);
         const effectiveGrade = snap.gradeLevel ?? (g?.[0]?.grade_level ?? null);
-        let effectiveFees = getBaseFees(effectiveGrade, feesData);
-        let effectiveFinRow = finRow;
-        if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
-          const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
-          effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
-          effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
-        }
+        if (!hasRecordInSy) {
+          setFinancialHold({
+            isOverdue: false,
+            overdueAmount: 0,
+            expectedCumulativeDue: 0,
+            balance: 0,
+            netAssessment: 0,
+            amountPaid: 0,
+          });
+        } else {
+          let effectiveFees = getBaseFees(effectiveGrade, feesData);
+          let effectiveFinRow = finRow;
+          if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
+            const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
+            effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
+            effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
+          }
 
-        setFinancialHold(evaluateFinancialHold({
-          financeRow: effectiveFinRow,
-          baseFees: effectiveFees,
-          primaryScholarship: priSch,
-          secondaryScholarship: secSch,
-          activeQuarterNumber: activeQuarter?.quarter_number || 1,
-          schoolYear: currentSy,
-        }));
+          setFinancialHold(evaluateFinancialHold({
+            financeRow: effectiveFinRow,
+            baseFees: effectiveFees,
+            primaryScholarship: priSch,
+            secondaryScholarship: secSch,
+            activeQuarterNumber: activeQuarter?.quarter_number || 1,
+            schoolYear: currentSy,
+          }));
+        }
 
         if (!ignore) {
           setSySnapshot(snap);

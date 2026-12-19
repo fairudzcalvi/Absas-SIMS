@@ -15,7 +15,7 @@ import {
 } from '../../utils/financeRules';
 import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 import {
-  fetchSchoolFeesRegistry,
+  fetchStudentOwnAdditionalFees,
   getStudentFeeChargesForSy,
   formatFeeScopeLabel,
 } from '../../utils/schoolFeesRegistry';
@@ -140,7 +140,7 @@ export default function StudentBalancePage() {
           supabase.from('scholarships').select('*'),
           fetchStudentSySnapshot(supabase, profile, currentSy, { isHistoricalYear }),
           fetchFeeMatrix(supabase),
-          fetchSchoolFeesRegistry(supabase),
+          fetchStudentOwnAdditionalFees(supabase),
         ]);
 
         if (ignore) return;

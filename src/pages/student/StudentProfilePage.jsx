@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
+import { MIN_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR } from '../../lib/passwordPolicy';
 import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
 import { fetchStudentSySnapshot } from '../../utils/teacherRoster';
 
@@ -72,8 +73,8 @@ export default function StudentProfilePage() {
     e.preventDefault();
     setPwStatus({ type: '', text: '' });
 
-    if (!newPassword || newPassword.trim().length < 6 || newPassword !== newPassword.trim()) {
-      setPwStatus({ type: 'error', text: 'Password must be at least 6 non-whitespace characters without leading/trailing spaces.' });
+    if (!newPassword || newPassword.trim().length < MIN_PASSWORD_LENGTH || newPassword !== newPassword.trim()) {
+      setPwStatus({ type: 'error', text: PASSWORD_LENGTH_ERROR });
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -231,7 +232,8 @@ export default function StudentProfilePage() {
                     type={showPassword ? 'text' : 'password'}
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
-                    placeholder="Enter at least 6 characters"
+                    placeholder={`Enter at least ${MIN_PASSWORD_LENGTH} characters`}
+                    minLength={MIN_PASSWORD_LENGTH}
                     required
                     style={{ flex: 1 }}
                   />

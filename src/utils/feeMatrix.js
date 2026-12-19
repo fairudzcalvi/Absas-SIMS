@@ -5,6 +5,8 @@
  * with persistent synchronization to Supabase and localStorage.
  */
 
+import { logDbError } from '../lib/supabaseClient.js';
+
 export const DEFAULT_GRADE_FEES = [
   // Elementary Department (Grades 1 – 6)
   { grade_level: 1,  level: 'Grade 1',  department: 'Elementary',  tuition: 15000, miscellaneous: 3500 },
@@ -175,11 +177,12 @@ export async function fetchFeeMatrix(supabase) {
     }
 
     // 2. Try school_settings
-    const { data: setRow } = await supabase
+    const { data: setRow, error: setErr } = await supabase
       .from('school_settings')
       .select('*')
       .limit(1)
       .maybeSingle();
+    if (setErr) logDbError('feeMatrix.fetchFeeMatrix(school_settings)', setErr);
 
     if (setRow?.fee_matrix) {
       const parsed = typeof setRow.fee_matrix === 'string'
@@ -195,7 +198,7 @@ export async function fetchFeeMatrix(supabase) {
       }
     }
   } catch (err) {
-    console.error('Error fetching fee matrix from Supabase:', err);
+    logDbError('feeMatrix.fetchFeeMatrix', err);
   }
 
   return cached;
@@ -265,7 +268,7 @@ export async function saveFeeMatrix(supabase, feeArray) {
       // Ignore if fee_matrix column does not exist on school_settings
     }
   } catch (err) {
-    console.error('Error saving fee matrix to Supabase:', err);
+    logDbError('feeMatrix.saveFeeMatrix', err);
     throw err;
   }
 

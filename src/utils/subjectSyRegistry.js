@@ -5,6 +5,8 @@
  * or added for that year, while preserving historical subjects per school year.
  */
 
+import { logDbError } from '../lib/supabaseClient.js';
+
 export const SUBJECT_SY_POLICY_NAME = 'School Year Subject Assignments';
 
 export function parseSubjectRegistry(rawDescription) {
@@ -36,11 +38,14 @@ export async function resolveBaselineSubjectBySy(supabase, allSubjects = []) {
   const allIds = Array.from(new Set((allSubjects ?? []).map(s => String(s.subject_id)).filter(Boolean)));
   if (!supabase || allIds.length === 0) return {};
 
-  const [{ data: syRows }, { data: schedRows }, { data: gradeRows }] = await Promise.all([
+  const [{ data: syRows, error: syErr }, { data: schedRows, error: schedErr }, { data: gradeRows, error: gradeErr }] = await Promise.all([
     supabase.from('school_years').select('id, year_label, is_active, created_at').order('year_label', { ascending: true }),
     supabase.from('schedules').select('school_year_id, school_year'),
     supabase.from('grades').select('school_year_id, school_year'),
   ]);
+  if (syErr) logDbError('subjectSyRegistry.resolveBaseline(school_years)', syErr);
+  if (schedErr) logDbError('subjectSyRegistry.resolveBaseline(schedules)', schedErr);
+  if (gradeErr) logDbError('subjectSyRegistry.resolveBaseline(grades)', gradeErr);
 
   const years = syRows ?? [];
   if (years.length === 0) return {};
@@ -80,13 +85,17 @@ export async function fetchSubjectRegistry(supabase, allSubjects = []) {
       .order('is_active', { ascending: false })
       .order('created_at', { ascending: true });
 
-    if (error) return {};
+    if (error) {
+      logDbError('subjectSyRegistry.fetchSubjectRegistry', error);
+      return {};
+    }
     const existingRow = (data ?? [])[0] || null;
     if (existingRow) {
       return parseSubjectRegistry(existingRow.description);
     }
     return await resolveBaselineSubjectBySy(supabase, allSubjects);
-  } catch {
+  } catch (err) {
+    logDbError('subjectSyRegistry.fetchSubjectRegistry(catch)', err);
     return {};
   }
 }

@@ -1,11 +1,23 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { createClient } from '@supabase/supabase-js';
+import {
+  supabase,
+  isSupabaseConfigured,
+  supabaseConfigError,
+  logDbError,
+} from '../lib/supabaseClient';
+import {
+  PORTAL_ROLES,
+  BLOCKED_FACULTY_STATUSES,
+  BLOCKED_STUDENT_STATUSES,
+} from '../lib/roles';
 import { emailPattern } from '../utils/email';
 
-const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
-);
+const INTERNAL_POLICY_NAMES = new Set([
+  'Tuition & Miscellaneous Fee Matrix',
+  'Student Financial Assistance Registry',
+  'Student Additional Fees Registry',
+  'School Year Subject Assignments',
+]);
 
 /* eslint-disable react-refresh/only-export-components */
 export const AuthContext = createContext(null);
@@ -30,15 +42,18 @@ export function AuthProvider({ children }) {
   const [availableQuarters, setAvailableQuarters]       = useState([]);
   const [activePolicy, setActivePolicy]                 = useState(null);
   const [academicPolicies, setAcademicPolicies]         = useState([]);
+  const [dbError, setDbError]                           = useState(supabaseConfigError);
   const prevActiveIdRef = useRef(null);
 
   async function fetchAcademicInfo() {
+    if (!supabase) return;
     try {
       // 1. Fetch all school years
-      const { data: allYears } = await supabase
+      const { data: allYears, error: syErr } = await supabase
         .from('school_years')
         .select('*')
         .order('created_at', { ascending: false });
+      if (syErr) logDbError('AuthContext.fetchAcademicInfo(school_years)', syErr);
 
       const yearsList = allYears || [];
       setSchoolYears(yearsList);
@@ -61,7 +76,7 @@ export function AuthProvider({ children }) {
 
       // 2. Fetch active quarter for the active school year
       if (activeSy) {
-        const { data: qData } = await supabase
+        const { data: qData, error: qErr } = await supabase
           .from('quarters')
           .select('*')
           .eq('school_year_id', activeSy.id)
@@ -69,14 +84,16 @@ export function AuthProvider({ children }) {
           .order('quarter_number', { ascending: true })
           .limit(1)
           .maybeSingle();
+        if (qErr) logDbError('AuthContext.fetchAcademicInfo(quarters)', qErr);
         setActiveQuarter(qData || null);
       } else {
         // Fallback to school_settings if school_years table has no active record
-        const { data: settings } = await supabase
+        const { data: settings, error: setErr } = await supabase
           .from('school_settings')
           .select('school_year')
           .limit(1)
           .maybeSingle();
+        if (setErr) logDbError('AuthContext.fetchAcademicInfo(school_settings)', setErr);
         if (settings?.school_year) {
           const fallback = { year_label: settings.school_year, is_active: true };
           setActiveSchoolYear(fallback);
@@ -84,15 +101,16 @@ export function AuthProvider({ children }) {
         }
       }
 
-      // 3. Fetch active Academic grading policies (exclude Financial fee-matrix JSON and non-academic entries)
-      const { data: polRows } = await supabase
+      // 3. Fetch active Academic grading policies (exclude internal JSON registries stored in school_policies)
+      const { data: polRows, error: polErr } = await supabase
         .from('school_policies')
         .select('*')
         .eq('is_active', true)
         .eq('category', 'Academic')
         .order('created_at', { ascending: false });
+      if (polErr) logDbError('AuthContext.fetchAcademicInfo(school_policies)', polErr);
 
-      const polList = polRows || [];
+      const polList = (polRows || []).filter(p => !INTERNAL_POLICY_NAMES.has(p.policy_name));
       setAcademicPolicies(polList);
       const defaultStandard = polList.find(p =>
         /standard|jhs|elementary|deped order/i.test(p.policy_name || '') &&
@@ -108,40 +126,43 @@ export function AuthProvider({ children }) {
         attendance_warning_threshold: 10,
       });
     } catch (err) {
-      console.error('Error fetching academic info and policies:', err);
+      logDbError('AuthContext.fetchAcademicInfo', err);
     }
   }
 
   // Fetch quarters whenever selectedSchoolYear changes
   useEffect(() => {
     async function loadSelectedSyQuarters() {
-      if (!selectedSchoolYear?.id) {
+      if (!supabase || !selectedSchoolYear?.id) {
         setAvailableQuarters([]);
         setSelectedQuarter(null);
         return;
       }
       try {
-        const { data: qData } = await supabase
+        const { data: qData, error: qErr } = await supabase
           .from('quarters')
           .select('*')
           .eq('school_year_id', selectedSchoolYear.id)
           .order('quarter_number', { ascending: true });
+        if (qErr) logDbError('AuthContext.loadSelectedSyQuarters', qErr);
 
         const qList = qData || [];
         setAvailableQuarters(qList);
         const activeQ = qList.find(q => q.is_active) || qList[0] || null;
         setSelectedQuarter(activeQ);
       } catch (err) {
-        console.error('Error loading quarters for selected school year:', err);
+        logDbError('AuthContext.loadSelectedSyQuarters', err);
       }
     }
     loadSelectedSyQuarters();
   }, [selectedSchoolYear]);
 
   async function resolveRole(currentSession) {
+    if (!supabase) return;
     if (!currentSession) {
       setRole(null);
       setProfile(null);
+      setDbError('');
       return;
     }
 
@@ -152,9 +173,11 @@ export function AuthProvider({ children }) {
     }
 
     try {
+      setDbError('');
       // Anchor lookup on auth user_id first, with case-insensitive email fallback for legacy linked records
       const authUid = currentSession.user.id || null;
       const email = currentSession.user.email ? emailPattern(currentSession.user.email) : '';
+      let lookupError = null;
 
       async function findAnchoredProfile(table) {
         if (authUid) {
@@ -164,7 +187,12 @@ export function AuthProvider({ children }) {
             .eq('user_id', authUid)
             .limit(1)
             .maybeSingle();
-          if (!byUid.error && byUid.data) return byUid.data;
+          if (byUid.error) {
+            logDbError(`AuthContext.resolveRole(${table}.user_id)`, byUid.error);
+            if (!lookupError) lookupError = byUid.error;
+          } else if (byUid.data) {
+            return byUid.data;
+          }
         }
         if (email) {
           const byEmail = await supabase
@@ -173,7 +201,12 @@ export function AuthProvider({ children }) {
             .ilike('email', email)
             .limit(1)
             .maybeSingle();
-          if (!byEmail.error && byEmail.data) return byEmail.data;
+          if (byEmail.error) {
+            logDbError(`AuthContext.resolveRole(${table}.email)`, byEmail.error);
+            if (!lookupError) lookupError = byEmail.error;
+          } else if (byEmail.data) {
+            return byEmail.data;
+          }
         }
         return null;
       }
@@ -182,7 +215,7 @@ export function AuthProvider({ children }) {
       const admin = await findAnchoredProfile('admins');
 
       if (admin) {
-        setRole('admin');
+        setRole(PORTAL_ROLES.ADMIN);
         setProfile(admin);
         return;
       }
@@ -192,12 +225,12 @@ export function AuthProvider({ children }) {
 
       if (faculty) {
         const empStatus = (faculty.employment_status || 'active').toLowerCase();
-        if (faculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes(empStatus)) {
-          setRole('inactive');
+        if (faculty.is_archived || BLOCKED_FACULTY_STATUSES.includes(empStatus)) {
+          setRole(PORTAL_ROLES.INACTIVE);
           setProfile(null);
           return;
         }
-        setRole('teacher');
+        setRole(PORTAL_ROLES.TEACHER);
         setProfile(faculty);
         return;
       }
@@ -207,34 +240,52 @@ export function AuthProvider({ children }) {
 
       if (student) {
         const stuStatus = (student.status || 'active').toLowerCase();
-        if (student.is_archived || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'].includes(stuStatus)) {
-          setRole('inactive');
+        if (student.is_archived || BLOCKED_STUDENT_STATUSES.includes(stuStatus)) {
+          setRole(PORTAL_ROLES.INACTIVE);
           setProfile(null);
           return;
         }
-        setRole('student');
+        setRole(PORTAL_ROLES.STUDENT);
         setProfile(student);
         return;
       }
 
-      // Logged in but not found in any table
-      setRole('unknown');
+      // Logged in but not found in any table (surface real DB error if one occurred)
+      if (lookupError) {
+        setDbError(`Database error verifying portal account (${lookupError.code || 'DB_ERROR'}): ${lookupError.message}`);
+      }
+      setRole(PORTAL_ROLES.UNKNOWN);
       setProfile(null);
     } catch (err) {
-      console.error('Error resolving account role:', err);
-      setRole('unknown');
+      logDbError('AuthContext.resolveRole', err);
+      setDbError(err?.message || 'Unable to verify account role from database.');
+      setRole(PORTAL_ROLES.UNKNOWN);
       setProfile(null);
     }
   }
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      resolveRole(session);
-      if (session) {
-        fetchAcademicInfo();
-      }
-    });
+    if (!supabase) {
+      return;
+    }
+
+    supabase.auth.getSession()
+      .then(({ data: { session }, error }) => {
+        if (error) {
+          logDbError('AuthContext.getSession', error);
+          setDbError(error.message || 'Unable to restore login session.');
+        }
+        setSession(session ?? null);
+        resolveRole(session ?? null);
+        if (session) {
+          fetchAcademicInfo();
+        }
+      })
+      .catch(err => {
+        logDbError('AuthContext.getSession(catch)', err);
+        setDbError(err?.message || 'Unable to connect to authentication service.');
+        setSession(null);
+      });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'PASSWORD_RECOVERY') {
@@ -261,16 +312,65 @@ export function AuthProvider({ children }) {
   }, []);
 
   async function logout() {
-    await supabase.auth.signOut();
+    if (supabase) {
+      const { error } = await supabase.auth.signOut();
+      if (error) logDbError('AuthContext.logout', error);
+    }
     setIsPasswordRecovery(false);
     setRole(null);
     setProfile(null);
+    setDbError('');
+  }
+
+  if (!isSupabaseConfigured) {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        backgroundColor: '#8B0000',
+        padding: '24px',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+      }}>
+        <div style={{
+          backgroundColor: '#fff',
+          borderRadius: '12px',
+          padding: '32px',
+          maxWidth: '560px',
+          width: '100%',
+          boxShadow: '0 8px 32px rgba(0,0,0,0.25)',
+          color: '#1e293b',
+        }}>
+          <h1 style={{ margin: '0 0 10px 0', fontSize: '20px', color: '#8B0000' }}>
+            Database Connection Not Configured
+          </h1>
+          <p style={{ margin: '0 0 14px 0', fontSize: '14px', lineHeight: 1.6 }}>
+            {supabaseConfigError}
+          </p>
+          <div style={{
+            backgroundColor: '#f8fafc',
+            border: '1px solid #e2e8f0',
+            borderRadius: '8px',
+            padding: '12px 14px',
+            fontSize: '13px',
+            fontFamily: 'monospace',
+            lineHeight: 1.7,
+          }}>
+            <div>VITE_SUPABASE_URL=https://&lt;your-project-ref&gt;.supabase.co</div>
+            <div>VITE_SUPABASE_ANON_KEY=&lt;your-publishable-or-anon-key&gt;</div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
     <AuthContext.Provider value={{
       session,
       supabase,
+      isSupabaseConfigured,
+      dbError,
       role,
       profile,
       isPasswordRecovery,

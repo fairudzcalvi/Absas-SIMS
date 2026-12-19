@@ -1,5 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { getAdminDisplayRole } from '../lib/roles';
+import { MIN_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR } from '../lib/passwordPolicy';
 import { fetchFeeMatrix, saveFeeMatrix, DEFAULT_FEES } from '../utils/feeMatrix';
 import { cleanSectionName } from '../utils/formatters';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
@@ -148,7 +150,7 @@ const TABS = [
 
 /* ── Main Settings Page ─────────────────────────────────── */
 export default function SettingsPage() {
-  const { supabase, session, refreshAcademicYear, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
+  const { supabase, session, profile, refreshAcademicYear, selectedSchoolYear, activeSchoolYear, activeQuarter } = useAuth();
   const currentSy = selectedSchoolYear || activeSchoolYear;
   const [activeTab, setActiveTab] = useState('school');
 
@@ -208,7 +210,7 @@ export default function SettingsPage() {
         {activeTab === 'sections'     && <SectionsManagerTab     supabase={supabase} />}
         {activeTab === 'fees'         && <FeesScholarshipsTab    supabase={supabase} />}
         {activeTab === 'policies'     && <SchoolPoliciesTab      supabase={supabase} />}
-        {activeTab === 'account_data' && <AccountAndDataTab      supabase={supabase} session={session} />}
+        {activeTab === 'account_data' && <AccountAndDataTab      supabase={supabase} session={session} profile={profile} />}
       </div>
     </>
   );
@@ -494,6 +496,23 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
           .select('subject_id'),
       ]);
 
+      // Verify all reads succeeded before running bulk status transitions so a transient DB error never archives records
+      const readFailures = [
+        enrRes.error && `enrollments: ${enrRes.error.message}`,
+        stuRes.error && `students: ${stuRes.error.message}`,
+        schedRes.error && `schedules: ${schedRes.error.message}`,
+        secRes.error && `sections: ${secRes.error.message}`,
+        facRes.error && `faculty: ${facRes.error.message}`,
+        subjRes.error && `subjects: ${subjRes.error.message}`,
+      ].filter(Boolean);
+      if (readFailures.length > 0) {
+        console.error('[ABSAS-SIMS DB] handleSetActiveSY read failure:', readFailures);
+        setSySwitchNotice(`Activated S.Y. ${targetSy?.year_label || ''}, but skipped automatic archiving because database reads failed: ${readFailures.join('; ')}`);
+        await fetchData();
+        if (refreshAcademicYear) await refreshAcademicYear();
+        return;
+      }
+
       const latestEnr = new Map();
       for (const e of enrRes.data ?? []) {
         if (!e.student_record_id || latestEnr.has(e.student_record_id)) continue;
@@ -506,11 +525,12 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         }
       }
 
+      const preserveStudentExitStatuses = ['graduated', 'dropped', 'transferred', 'transferred out', 'inactive'];
       const stuToArchive = [];
       const stuToActivate = [];
       for (const s of stuRes.data ?? []) {
         const stLower = (s.status || 'Active').toLowerCase();
-        if (stLower === 'graduated') continue;
+        if (preserveStudentExitStatuses.includes(stLower)) continue;
         const inTargetSy = activeTargetStuIds.has(s.student_record_id);
         if (inTargetSy) {
           if (s.is_archived || stLower === 'archived') {
@@ -581,7 +601,8 @@ function AcademicYearsTab({ supabase, refreshAcademicYear }) {
         setSySwitchNotice(`Switched to S.Y. ${label} with warnings: ${transitionErrors.join(' | ')}`);
       } else {
         setSySwitchNotice(
-          `Active School Year set to S.Y. ${label}. Moved ${stuToArchive.length} un-enrolled student(s) and ${facToArchive.length} unassigned faculty member(s) to Archived.`
+          `Active School Year set to S.Y. ${label}. Moved ${stuToArchive.length} un-enrolled student(s) and ${facToArchive.length} unassigned faculty member(s) to Archived.` +
+          (facToArchive.length > 0 ? ' Restore returning faculty in Faculty Records to re-enable Teacher Portal login and scheduling.' : '')
         );
       }
     } finally {
@@ -2916,11 +2937,20 @@ function SchoolPoliciesTab({ supabase }) {
   });
 
   const fetchPolicies = useCallback(async () => {
-    const { data } = await supabase.from('school_policies').select('*').order('created_at', { ascending: false });
-    // Hide the internal Fee Matrix JSON storage row from the editable Policies list
-    const visible = (data || []).filter(
-      p => !(p.category === 'Financial' && p.policy_name === 'Tuition & Miscellaneous Fee Matrix')
-    );
+    const { data, error } = await supabase.from('school_policies').select('*').order('created_at', { ascending: false });
+    if (error) {
+      console.error('[ABSAS-SIMS DB] SettingsPage.fetchPolicies:', error);
+      setPolicyError(`Unable to load school policies: ${error.message}`);
+      return;
+    }
+    // Hide internal JSON registry storage rows from the editable Policies list
+    const internalPolicyNames = new Set([
+      'Tuition & Miscellaneous Fee Matrix',
+      'Student Financial Assistance Registry',
+      'Student Additional Fees Registry',
+      'School Year Subject Assignments',
+    ]);
+    const visible = (data || []).filter(p => !internalPolicyNames.has(p.policy_name));
     setPolicies(visible);
   }, [supabase]);
 
@@ -3147,7 +3177,7 @@ function SchoolPoliciesTab({ supabase }) {
 /* ══════════════════════════════════════════════════════════
    TAB 6: Admin Account & Data Management
    ══════════════════════════════════════════════════════════ */
-function AccountAndDataTab({ supabase, session }) {
+function AccountAndDataTab({ supabase, session, profile }) {
   const [pwForm, setPwForm] = useState({ newPw: '', confirm: '' });
   const [pwStatus, setPwStatus] = useState('');
   const [saving, setSaving] = useState(false);
@@ -3156,7 +3186,10 @@ function AccountAndDataTab({ supabase, session }) {
   async function handleChangePassword(e) {
     e.preventDefault();
     if (pwForm.newPw !== pwForm.confirm) { setPwStatus('error:Passwords do not match.'); return; }
-    if (pwForm.newPw.length < 8)         { setPwStatus('error:Password must be at least 8 characters.'); return; }
+    if (!pwForm.newPw || pwForm.newPw.trim().length < MIN_PASSWORD_LENGTH || pwForm.newPw !== pwForm.newPw.trim()) {
+      setPwStatus(`error:${PASSWORD_LENGTH_ERROR}`);
+      return;
+    }
     setSaving(true);
     const { error } = await supabase.auth.updateUser({ password: pwForm.newPw });
     setSaving(false);
@@ -3207,7 +3240,7 @@ function AccountAndDataTab({ supabase, session }) {
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px', fontSize: '14px', padding: '12px 0' }}>
           <div><span style={{ color: '#8B0000', fontWeight: '600' }}>Email Address: </span>{session?.user?.email ?? 'admin@absas.edu'}</div>
-          <div><span style={{ color: '#8B0000', fontWeight: '600' }}>System Role: </span>Super Administrator</div>
+          <div><span style={{ color: '#8B0000', fontWeight: '600' }}>System Role: </span>{getAdminDisplayRole(profile)}</div>
           <div><span style={{ color: '#8B0000', fontWeight: '600' }}>User ID: </span><span style={{ fontFamily: 'monospace', fontSize: '12px' }}>{session?.user?.id || '—'}</span></div>
           <div><span style={{ color: '#8B0000', fontWeight: '600' }}>Database Status: </span><span style={styles.badgeActive}>Connected to Supabase</span></div>
         </div>
@@ -3222,7 +3255,7 @@ function AccountAndDataTab({ supabase, session }) {
           <div className="form-grid">
             <div className="form-group">
               <label>New Password</label>
-              <input type="password" value={pwForm.newPw} onChange={e => setPwForm(f => ({ ...f, newPw: e.target.value }))} placeholder="Min. 8 characters" />
+              <input type="password" value={pwForm.newPw} onChange={e => setPwForm(f => ({ ...f, newPw: e.target.value }))} minLength={MIN_PASSWORD_LENGTH} placeholder={`Min. ${MIN_PASSWORD_LENGTH} characters`} />
             </div>
             <div className="form-group">
               <label>Confirm Password</label>

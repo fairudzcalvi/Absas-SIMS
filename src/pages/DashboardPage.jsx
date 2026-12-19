@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { cleanSectionName } from '../utils/formatters';
 import { isFacultyAssignedInSy } from '../utils/teacherRoster';
 
@@ -179,10 +180,11 @@ export default function DashboardPage() {
           : Promise.resolve({ data: [] }),
       ]);
 
-      if (studentsRes.error) console.error('Dashboard students fetch error:', studentsRes.error);
-      if (facultyRes.error) console.error('Dashboard faculty fetch error:', facultyRes.error);
-      if (secRes.error) console.error('Dashboard sections fetch error:', secRes.error);
-      if (enrRes.error) console.error('Dashboard enrollments fetch error:', enrRes.error);
+      if (studentsRes.error) logDbError('DashboardPage.students', studentsRes.error);
+      if (facultyRes.error) logDbError('DashboardPage.faculty', facultyRes.error);
+      if (secRes.error) logDbError('DashboardPage.sections', secRes.error);
+      if (enrRes.error) logDbError('DashboardPage.enrollments', enrRes.error);
+      if (schedRes.error) logDbError('DashboardPage.schedules', schedRes.error);
 
       const allStu = studentsRes.data ?? [];
       const activeStu = allStu.filter(s => !s.is_archived && !['archived', 'inactive', 'graduated', 'dropped', 'transferred', 'transferred out'].includes((s.status || 'active').toLowerCase()));

@@ -119,8 +119,8 @@ export default function TeacherSidebar({ isOpen = false, onClose }) {
 
       <div className="sidebar-footer">
         <div className="user-info">
-          <div className="user-name">{name || 'System Administrator'}</div>
-          <div className="user-role">{profile?.role ?? 'Administrator'}</div>
+          <div className="user-name">{name || 'Faculty Member'}</div>
+          <div className="user-role">{profile?.role ?? 'Teacher'}</div>
         </div>
         <button className="logout-btn-sidebar" onClick={logout}>
           <IcoLogout /> Logout

@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { cleanSectionName, formatGradeSection } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../utils/financeRules';
@@ -162,14 +163,14 @@ export default function TranscriptsPage() {
 
     // 1. Fetch students, S.Y. enrollments, S.Y. sections, transcripts, finances, scholarships, fees, settings
     const [
-      { data: studentData },
-      { data: enrData },
-      { data: secData },
-      { data: transcriptData },
-      { data: finData },
-      { data: schData },
+      { data: studentData, error: stuErr },
+      { data: enrData, error: enrErr },
+      { data: secData, error: secErr },
+      { data: transcriptData, error: trErr },
+      { data: finData, error: finErr },
+      { data: schData, error: schErr },
       feesData,
-      { data: sysSettings },
+      { data: sysSettings, error: setErr },
     ] = await Promise.all([
       supabase
         .from('students')
@@ -177,16 +178,24 @@ export default function TranscriptsPage() {
         .order('last_name'),
       currentSy?.id
         ? supabase.from('enrollments').select('student_record_id, grade_level, section_id, scholarship_id, secondary_scholarship_id, enrollment_status, created_at').eq('school_year_id', currentSy.id).order('created_at', { ascending: false })
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], error: null }),
       currentSy?.id
         ? supabase.from('sections').select('id, section_name').eq('school_year_id', currentSy.id)
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], error: null }),
       supabase.from('transcripts').select('transcript_id, student_record_id, general_average, generated_date, school_year').order('created_at', { ascending: false }),
       supabase.from('student_finances').select('*').order('finance_id', { ascending: false }),
       supabase.from('scholarships').select('*'),
       fetchFeeMatrix(supabase),
       supabase.from('school_settings').select('*').limit(1).maybeSingle(),
     ]);
+
+    if (stuErr) logDbError('TranscriptsPage.students', stuErr);
+    if (enrErr) logDbError('TranscriptsPage.enrollments', enrErr);
+    if (secErr) logDbError('TranscriptsPage.sections', secErr);
+    if (trErr) logDbError('TranscriptsPage.transcripts', trErr);
+    if (finErr) logDbError('TranscriptsPage.student_finances', finErr);
+    if (schErr) logDbError('TranscriptsPage.scholarships', schErr);
+    if (setErr) logDbError('TranscriptsPage.school_settings', setErr);
 
     setSchoolSettings(sysSettings || null);
 
@@ -255,7 +264,7 @@ export default function TranscriptsPage() {
         (finData ?? []).find(
           f =>
             f.student_record_id === s.student_record_id &&
-            ((currentSy?.id && f.school_year_id === currentSy.id) || (syLabel && f.school_year === syLabel))
+            ((currentSy?.id && f.school_year_id && String(f.school_year_id) === String(currentSy.id)) || (syLabel && f.school_year === syLabel))
         ) ||
         (!isHistoricalYear
           ? (finData ?? []).find(f => f.student_record_id === s.student_record_id && !f.school_year_id && !f.school_year)
@@ -385,6 +394,11 @@ export default function TranscriptsPage() {
       return;
     }
 
+    if (isHistoricalYear) {
+      alert(`Read-Only View: Switch back to Active S.Y. (${activeSchoolYear?.year_label || 'Current'}) before generating or modifying transcripts.`);
+      return;
+    }
+
     setGeneratingId(studentId);
     try {
       const { data: gData, error: gErr } = await supabase
@@ -405,13 +419,14 @@ export default function TranscriptsPage() {
       const syLabel = currentSy?.year_label || activeSchoolYear?.year_label || '2025-2026';
 
       // Scope transcript persistence per (student_record_id, school_year) so generating new S.Y. never overwrites past S.Y. records
-      const { data: existingTr } = await supabase
+      const { data: existingTr, error: existingTrErr } = await supabase
         .from('transcripts')
         .select('transcript_id')
         .eq('student_record_id', studentId)
         .eq('school_year', syLabel)
         .limit(1)
         .maybeSingle();
+      if (existingTrErr) logDbError('TranscriptsPage.markGenerated(lookup)', existingTrErr);
 
       const trCorePayload = {
         student_record_id: studentId,
@@ -695,8 +710,8 @@ export default function TranscriptsPage() {
                             <button
                               className="btn btn-primary btn-sm"
                               onClick={() => markGenerated(s.student_record_id)}
-                              disabled={Boolean(hold?.isOverdue) || generatingId === s.student_record_id}
-                              title={hold?.isOverdue ? 'Withheld due to overdue balance' : 'Mark Transcript Generated'}
+                              disabled={isHistoricalYear || Boolean(hold?.isOverdue) || generatingId === s.student_record_id}
+                              title={isHistoricalYear ? 'Read-only in historical School Year' : (hold?.isOverdue ? 'Withheld due to overdue balance' : 'Mark Transcript Generated')}
                             >
                               <IcoGenerate /> {generatingId === s.student_record_id ? 'Saving...' : 'Generate'}
                             </button>

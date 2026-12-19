@@ -1,7 +1,5 @@
-import { createClient } from '@supabase/supabase-js';
-
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+import { createEphemeralSupabaseClient } from '../lib/supabaseClient.js';
+import { MIN_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR } from '../lib/passwordPolicy.js';
 
 /**
  * Returns an ephemeral, isolated Supabase client that does NOT persist session.
@@ -9,13 +7,7 @@ const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
  * the currently logged-in school administrator.
  */
 export function getIsolatedAuthClient() {
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
-  });
+  return createEphemeralSupabaseClient();
 }
 
 /**
@@ -38,8 +30,8 @@ export async function createPortalUser({ email, password, fullName, role }) {
   if (!email || !email.trim()) {
     throw new Error('A valid email address is required to create a login account.');
   }
-  if (!password || password.trim().length < 6) {
-    throw new Error('Password must be at least 6 characters long.');
+  if (!password || password.trim().length < MIN_PASSWORD_LENGTH || password !== password.trim()) {
+    throw new Error(PASSWORD_LENGTH_ERROR);
   }
 
   const client = getIsolatedAuthClient();

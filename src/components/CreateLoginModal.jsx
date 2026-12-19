@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { createPortalUser, generateDefaultPassword } from '../utils/authProvisioning';
 
 function IcoKey() {
@@ -38,10 +40,12 @@ export default function CreateLoginModal({ target, onClose, onSuccess }) {
 }
 
 function CreateLoginModalInner({ target, onClose, onSuccess }) {
+  const { supabase } = useAuth();
   const [password, setPassword]     = useState(() => generateDefaultPassword(target?.type === 'student' ? 'Student' : 'Faculty'));
   const [showPassword, setShowPass] = useState(true);
   const [loading, setLoading]       = useState(false);
   const [error, setError]           = useState('');
+  const [linkWarning, setLinkWarning] = useState('');
   const [successInfo, setSuccessInfo] = useState(null);
   const [copied, setCopied]         = useState(false);
 
@@ -52,6 +56,7 @@ function CreateLoginModalInner({ target, onClose, onSuccess }) {
   async function handleCreate(e) {
     if (e) e.preventDefault();
     setError('');
+    setLinkWarning('');
     setLoading(true);
 
     try {
@@ -61,6 +66,22 @@ function CreateLoginModalInner({ target, onClose, onSuccess }) {
         fullName: name,
         role: target.role || (target.type === 'student' ? 'student' : 'teacher'),
       });
+
+      // Anchor the new Supabase Auth UUID onto the students / faculty record so login stays linked even if email changes
+      if (supabase && res.user?.id && target.id && (target.type === 'student' || target.type === 'faculty')) {
+        const table = target.type === 'student' ? 'students' : 'faculty';
+        const pkCol = target.type === 'student' ? 'student_record_id' : 'faculty_record_id';
+        const { error: linkErr } = await supabase
+          .from(table)
+          .update({ user_id: res.user.id })
+          .eq(pkCol, target.id);
+        if (linkErr) {
+          logDbError(`CreateLoginModal.linkUserId(${table})`, linkErr);
+          setLinkWarning(
+            `Auth login was created, but linking user_id on ${table} failed (${linkErr.message}). The user can still log in by matching email.`
+          );
+        }
+      }
 
       setSuccessInfo({
         email: res.email,
@@ -131,6 +152,20 @@ function CreateLoginModalInner({ target, onClose, onSuccess }) {
               <p style={{ margin: '0 0 12px 0', fontSize: '13px' }}>
                 Credentials for <strong>{name}</strong> have been created in the authentication system. The user can now log in to the portal.
               </p>
+
+              {linkWarning && (
+                <div style={{
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  color: '#92400e',
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  fontSize: '12px',
+                  marginBottom: '12px',
+                }}>
+                  {linkWarning}
+                </div>
+              )}
 
               <div style={{
                 background: '#ffffff',

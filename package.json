@@ -9,7 +9,9 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "node src/__tests__/verify-system.mjs",
-    "test:schema": "node src/__tests__/verify-schema.mjs"
+    "test:schema": "node src/__tests__/verify-schema.mjs",
+    "test:rls": "node src/__tests__/verify-rls.mjs",
+    "test:e2e": "node src/__tests__/verify-portals-e2e.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.3",

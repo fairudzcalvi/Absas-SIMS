@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { formatGradeSection, getSchoolYearStartYear } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix, normalizeFeeArray } from '../utils/feeMatrix';
 import {
@@ -10,6 +11,7 @@ import {
   calculateMonthlyInstallment,
   resolveAutoSiblingEligibility,
   computeQuarterlyBreakdown,
+  evaluateFinancialHold,
 } from '../utils/financeRules';
 import {
   FEE_SCOPE_OPTIONS,
@@ -194,6 +196,7 @@ export default function FinancePage() {
   const [sections, setSections]         = useState([]);
   const [enrollments, setEnrollments]   = useState([]);
   const [feeCharges, setFeeCharges]     = useState([]);
+  const [schoolSettings, setSchoolSettings] = useState(null);
   const [loading, setLoading]           = useState(true);
   const [dbNotice, setDbNotice]         = useState('');
 
@@ -355,13 +358,16 @@ export default function FinancePage() {
         setFinances(finData ?? []);
       }
 
-      // 5. Fetch Dynamic Fee Matrix & Additional Fee Charges Registry
-      const [feesData, chargesData] = await Promise.all([
+      // 5. Fetch Dynamic Fee Matrix, Additional Fee Charges Registry & School Profile Settings
+      const [feesData, chargesData, settingsRes] = await Promise.all([
         fetchFeeMatrix(supabase),
         fetchSchoolFeesRegistry(supabase),
+        supabase.from('school_settings').select('school_name, address').limit(1).maybeSingle(),
       ]);
+      if (settingsRes?.error) logDbError('FinancePage.school_settings', settingsRes.error);
       setFeeMatrix(feesData);
       setFeeCharges(chargesData);
+      setSchoolSettings(settingsRes?.data || null);
 
     } catch (err) {
       setDbNotice(err.message);
@@ -485,6 +491,17 @@ export default function FinancePage() {
       ? (Boolean(enrRow) || Boolean(fin))
       : !droppedOnly;
 
+    const financialHold = inSelectedSy
+      ? evaluateFinancialHold({
+          financeRow: fin || (isTransferee && monthsElapsed > 0 ? { months_elapsed: monthsElapsed, prorated_months: remainingMonths } : null),
+          baseFees: { tuition, misc },
+          primaryScholarship: sch,
+          secondaryScholarship: secSch,
+          activeQuarterNumber: (selectedQuarter || activeQuarter)?.quarter_number || 1,
+          schoolYear: effectiveSy,
+        })
+      : { isOverdue: false, overdueAmount: 0, expectedCumulativeDue: 0, balance: 0, netAssessment: 0, amountPaid: 0 };
+
     const siblingInfo = resolveAutoSiblingEligibility({
       targetStudent: student,
       allStudents: siblingPool,
@@ -515,6 +532,7 @@ export default function FinancePage() {
       remainingMonths,
       monthlyPlan,
       status,
+      financialHold,
       scholarship: sch,
       secondaryScholarship: secSch,
       strand: str,
@@ -548,9 +566,12 @@ export default function FinancePage() {
     if (studentFilter && String(s.student_record_id) !== String(studentFilter)) return false;
 
     if (statusFilter) {
-      if (statusFilter.toLowerCase() === 'pending') {
+      const sf = statusFilter.toLowerCase();
+      if (sf === 'pending') {
         if (acc.balance <= 0) return false;
-      } else if (acc.status.toLowerCase() !== statusFilter.toLowerCase()) {
+      } else if (sf === 'hold') {
+        if (!acc.financialHold?.isOverdue) return false;
+      } else if (acc.status.toLowerCase() !== sf) {
         return false;
       }
     }
@@ -800,13 +821,21 @@ export default function FinancePage() {
     }
   }
 
-  /* Shared payments insert helper (payments stores school_year_id UUID, not school_year text) */
+  /* Shared payments insert helper (persists both school_year_id UUID and school_year label when supported) */
   async function insertPaymentRecord(fields) {
-    const { school_year_id, ...coreFields } = fields;
-    const primaryPayload = school_year_id ? fields : coreFields;
+    const { school_year_id, school_year, ...coreFields } = fields;
+    const primaryPayload = {
+      ...coreFields,
+      ...(school_year_id ? { school_year_id } : {}),
+      ...(school_year ? { school_year } : {}),
+    };
     let res = await supabase.from('payments').insert([primaryPayload]).select().single();
     if (res.error && /column|schema cache|42703/i.test(res.error.message || '')) {
-      res = await supabase.from('payments').insert([coreFields]).select().single();
+      const syIdOnly = school_year_id ? { ...coreFields, school_year_id } : coreFields;
+      res = await supabase.from('payments').insert([syIdOnly]).select().single();
+      if (res.error && /column|schema cache|42703/i.test(res.error.message || '')) {
+        res = await supabase.from('payments').insert([coreFields]).select().single();
+      }
     }
     if (res.error) throw res.error;
     return res.data;
@@ -955,6 +984,7 @@ export default function FinancePage() {
             reference_number:  otherFeesForm.reference_number || null,
             remarks:           remarksWithTag,
             school_year_id:    syId,
+            school_year:       syLabel || null,
           });
         }
 
@@ -1109,6 +1139,7 @@ export default function FinancePage() {
         reference_number:  payForm.reference_number || null,
         remarks:           payForm.remarks || null,
         school_year_id:    syId,
+        school_year:       syLabel || null,
       });
 
       // 2. Update or insert into student_finances after payment is recorded
@@ -1252,7 +1283,18 @@ export default function FinancePage() {
 
       let recomputedHistoryFinance = null;
       if (isTuition && studentId) {
-        const existingFin = finances.find(f => f.student_record_id === studentId);
+        // Fetch live student_finances from DB instead of relying on potentially stale React state
+        let liveFinQ = supabase.from('student_finances').select('*').eq('student_record_id', studentId);
+        if (effectiveSy?.id && effectiveSy?.year_label) {
+          liveFinQ = liveFinQ.or(`school_year_id.eq.${effectiveSy.id},school_year.eq.${effectiveSy.year_label}`);
+        } else if (effectiveSy?.id) {
+          liveFinQ = liveFinQ.eq('school_year_id', effectiveSy.id);
+        } else if (effectiveSy?.year_label) {
+          liveFinQ = liveFinQ.eq('school_year', effectiveSy.year_label);
+        }
+        const { data: liveFinRows, error: liveFinLookupErr } = await liveFinQ.limit(1);
+        if (liveFinLookupErr) throw liveFinLookupErr;
+        const existingFin = (liveFinRows && liveFinRows[0]) || finances.find(f => f.student_record_id === studentId);
         if (existingFin) {
           const acc = studentAccounts.find(a => a.student.student_record_id === studentId);
           const newAmountPaid = Math.max(0, round2((Number(existingFin.amount_paid) || 0) - paymentAmount));
@@ -1640,6 +1682,7 @@ export default function FinancePage() {
               <label>Receivables / Payment Status</label>
               <select className="filter-select" style={{ width: '100%' }} value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
                 <option value="">All Statuses</option>
+                <option value="Hold">On Financial Hold (Overdue)</option>
                 <option value="Pending">Pending Receivables (Unpaid &amp; Partial)</option>
                 <option value="Paid">Fully Paid</option>
                 <option value="Partial">Partial Payment</option>
@@ -1867,12 +1910,32 @@ export default function FinancePage() {
                         )}
                       </td>
                       <td>
-                        <span style={
-                          acc.status === 'Paid' ? styles.badgePaid :
-                          acc.status === 'Partial' ? styles.badgePartial : styles.badgeUnpaid
-                        }>
-                          {acc.status}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+                          <span style={
+                            acc.status === 'Paid' ? styles.badgePaid :
+                            acc.status === 'Partial' ? styles.badgePartial : styles.badgeUnpaid
+                          }>
+                            {acc.status}
+                          </span>
+                          {acc.financialHold?.isOverdue && (
+                            <span
+                              title={`Overdue by ${peso(acc.financialHold.overdueAmount)} — grades and transcript printing locked`}
+                              style={{
+                                display: 'inline-block',
+                                fontSize: '10px',
+                                fontWeight: '700',
+                                padding: '2px 6px',
+                                borderRadius: '4px',
+                                background: '#fee2e2',
+                                color: '#991b1b',
+                                border: '1px solid #fecaca',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              On Financial Hold
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td>
                         <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
@@ -2975,8 +3038,12 @@ export default function FinancePage() {
             </div>
             <div className="modal-body" style={{ padding: '24px', background: '#fff', border: '2px solid #8B0000', borderRadius: '8px' }}>
               <div style={{ textAlign: 'center', borderBottom: '2px solid #8B0000', paddingBottom: '12px', marginBottom: '14px' }}>
-                <h3 style={{ color: '#8B0000', margin: '0 0 2px 0', fontSize: '18px' }}>A.B SIMPSONS ALLIANCE SCHOOL</h3>
-                <div style={{ fontSize: '12px', color: '#555' }}>San Pedro, Laguna • Official Cashier Receipt</div>
+                <h3 style={{ color: '#8B0000', margin: '0 0 2px 0', fontSize: '18px' }}>
+                  {(schoolSettings?.school_name || 'A.B. Simpson Alliance School Inc.').toUpperCase()}
+                </h3>
+                <div style={{ fontSize: '12px', color: '#555' }}>
+                  {schoolSettings?.address || 'Zamboanga City, Philippines'} • Official Cashier Receipt
+                </div>
                 <div style={{ fontSize: '14px', fontWeight: 'bold', color: '#8B0000', marginTop: '6px' }}>
                   OFFICIAL RECEIPT NO: {viewReceipt.payment?.or_number}
                 </div>
@@ -3048,7 +3115,12 @@ export default function FinancePage() {
             </div>
             <div className="modal-body" style={{ padding: '24px', background: '#fff', border: '2px solid #8B0000', borderRadius: '8px' }}>
               <div style={{ textAlign: 'center', borderBottom: '2px solid #8B0000', paddingBottom: '12px', marginBottom: '16px' }}>
-                <h3 style={{ color: '#8B0000', margin: '0 0 2px 0', fontSize: '18px' }}>A.B SIMPSONS ALLIANCE SCHOOL</h3>
+                <h3 style={{ color: '#8B0000', margin: '0 0 2px 0', fontSize: '18px' }}>
+                  {(schoolSettings?.school_name || 'A.B. Simpson Alliance School Inc.').toUpperCase()}
+                </h3>
+                {schoolSettings?.address && (
+                  <div style={{ fontSize: '11.5px', color: '#666', marginBottom: '2px' }}>{schoolSettings.address}</div>
+                )}
                 <div style={{ fontSize: '12px', color: '#555' }}>OFFICIAL STATEMENT OF ACCOUNT</div>
                 <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#8B0000', marginTop: '4px' }}>
                   ACADEMIC YEAR {effectiveSy?.year_label || '2026-2027'}

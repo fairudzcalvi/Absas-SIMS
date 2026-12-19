@@ -3,6 +3,7 @@ import { normalizeEmailOrNull } from '../utils/email';
 import { getNextStudentId, findStudentByStudentId, isStudentIdViolation, isLrnViolation, duplicateStudentIdMessage } from '../utils/studentId';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { cleanSectionName, formatGradeSection, getSchoolYearStartYear } from '../utils/formatters';
 import { getBaseFees, fetchFeeMatrix } from '../utils/feeMatrix';
 import {
@@ -165,6 +166,7 @@ export default function EnrollmentPage() {
   const [strands, setStrands]               = useState([]);
   const [scholarships, setScholarships]     = useState([]);
   const [feeMatrix, setFeeMatrix]           = useState(null);
+  const [schoolSettings, setSchoolSettings] = useState(null);
   const [priorGradesInfo, setPriorGradesInfo] = useState(null);
   const [includeOlderReturnees, setIncludeOlderReturnees] = useState(false);
   const [loading, setLoading]           = useState(true);
@@ -258,9 +260,14 @@ export default function EnrollmentPage() {
       }
       setScholarships(schData ?? []);
 
-      // 6. Fetch Fee Matrix for tuition proration previews
-      const feesData = await fetchFeeMatrix(supabase);
+      // 6. Fetch Fee Matrix & School Profile Settings for tuition proration previews and printed slips
+      const [feesData, settingsRes] = await Promise.all([
+        fetchFeeMatrix(supabase),
+        supabase.from('school_settings').select('school_name, address').limit(1).maybeSingle(),
+      ]);
+      if (settingsRes?.error) logDbError('EnrollmentPage.school_settings', settingsRes.error);
       setFeeMatrix(feesData);
+      setSchoolSettings(settingsRes?.data || null);
 
     } catch (err) {
       setDbNotice(err.message);
@@ -968,7 +975,8 @@ export default function EnrollmentPage() {
           const carryEntry = {
             id: carryId,
             student_record_id: Number(targetRecordId),
-            school_year_id: syId ? Number(syId) : null,
+            school_year_id: syId || null,
+            school_year: syLabel,
             school_year_label: syLabel,
             scholarship_id: null,
             grant_category: wizardForm.prior_scholarship_category || 'Carried-Over Grant (Transferee)',
@@ -1009,9 +1017,10 @@ export default function EnrollmentPage() {
               nextRegistry.push({
                 id: `ENR-${targetRecordId}-${syId || 'active'}-${schObj.id}-${idx}`,
                 student_record_id: Number(targetRecordId),
-                school_year_id: syId ? Number(syId) : null,
+                school_year_id: syId || null,
+                school_year: syLabel,
                 school_year_label: syLabel,
-                scholarship_id: Number(schObj.id),
+                scholarship_id: schObj.id || null,
                 grant_category: inferGrantCategory(schObj),
                 assistance_name: schObj.name,
                 assistance_code: schObj.code || 'GRANT',
@@ -2497,7 +2506,12 @@ export default function EnrollmentPage() {
             </div>
             <div className="modal-body" id="printable-matriculation-slip" style={{ padding: '24px', background: '#fff', border: '2px solid #8B0000', borderRadius: '8px' }}>
               <div style={{ textAlign: 'center', borderBottom: '2px solid #8B0000', paddingBottom: '12px', marginBottom: '16px' }}>
-                <h2 style={{ color: '#8B0000', margin: '0 0 4px 0', fontSize: '20px' }}>A.B SIMPSON ALLIANCE SCHOOL, INC</h2>
+                <h2 style={{ color: '#8B0000', margin: '0 0 4px 0', fontSize: '20px' }}>
+                  {(schoolSettings?.school_name || 'A.B. Simpson Alliance School Inc.').toUpperCase()}
+                </h2>
+                {schoolSettings?.address && (
+                  <div style={{ fontSize: '12px', color: '#666', marginBottom: '2px' }}>{schoolSettings.address}</div>
+                )}
                 <div style={{ fontSize: '13px', color: '#555' }}>OFFICIAL ENROLLMENT CERTIFICATE</div>
                 <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#8B0000', marginTop: '4px' }}>
                   ACADEMIC YEAR {currentSy?.year_label || activeSchoolYear?.year_label || '2026-2027'}

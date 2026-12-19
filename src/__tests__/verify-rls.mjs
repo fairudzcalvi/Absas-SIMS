@@ -137,6 +137,63 @@ for (const fileName of ['supabase_complete_migration.sql', 'supabase_patch_revis
   });
 }
 
+// 1b. Static SQL audit for versioned migrations in supabase/migrations/
+const migrationsDir = path.join(root, 'supabase', 'migrations');
+if (fs.existsSync(migrationsDir)) {
+  for (const migFile of fs.readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort()) {
+    const rawSql = fs.readFileSync(path.join(migrationsDir, migFile), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    check(`supabase/migrations/${migFile}: contains zero permissive USING (true) / WITH CHECK (true) clauses`, () => {
+      assert.ok(!/USING\s*\(\s*true\s*\)/i.test(sql), 'Found permissive USING (true)');
+      assert.ok(!/WITH\s+CHECK\s*\(\s*true\s*\)/i.test(sql), 'Found permissive WITH CHECK (true)');
+    });
+  }
+
+  const hardeningPath = path.join(migrationsDir, '20261219000000_db_connectivity_rls_hardening.sql');
+  if (fs.existsSync(hardeningPath)) {
+    const hardeningSql = stripSqlComments(fs.readFileSync(hardeningPath, 'utf8'));
+    check('20261219000000_db_connectivity_rls_hardening.sql: restricts school_policies PII registries & adds get_my_additional_fees + ID login lookup + portal_roles', () => {
+      assert.ok(hardeningSql.includes('FUNCTION public.get_my_additional_fees()'), 'Missing get_my_additional_fees RPC');
+      assert.ok(hardeningSql.includes('Student Financial Assistance Registry'), 'Must exclude Financial Assistance Registry from non-admin select');
+      assert.ok(hardeningSql.includes('Student Additional Fees Registry'), 'Must exclude Additional Fees Registry from non-admin select');
+      assert.ok(hardeningSql.includes('faculty_id') && hardeningSql.includes('student_id') && hardeningSql.includes('lrn_id'), 'resolve_login_email must support official IDs');
+      assert.ok(hardeningSql.includes('CREATE TABLE IF NOT EXISTS public.portal_roles'), 'Must define additive portal_roles reference table');
+      assert.ok(hardeningSql.includes('ALTER TABLE public.portal_roles ENABLE ROW LEVEL SECURITY'), 'portal_roles must enable RLS');
+      assert.ok(hardeningSql.includes('portal_roles_admin_all') && hardeningSql.includes('portal_roles_portal_select'), 'portal_roles must define role-scoped RLS policies');
+    });
+
+    check('20261219000000_db_connectivity_rls_hardening.sql: enforces strict default-deny grade RLS (SELECT=taught|advisory, write=taught|coverage)', () => {
+      assert.ok(hardeningSql.includes('FUNCTION public.can_faculty_edit_grade'), 'Missing can_faculty_edit_grade helper');
+      assert.ok(hardeningSql.includes('FUNCTION public.can_faculty_view_grade'), 'Missing can_faculty_view_grade helper');
+      assert.ok(hardeningSql.includes('DROP POLICY IF EXISTS grades_faculty_all ON public.grades'), 'Must replace broad grades_faculty_all policy');
+      assert.ok(hardeningSql.includes('CREATE POLICY grades_faculty_select ON public.grades'), 'Missing grades_faculty_select policy');
+      assert.ok(hardeningSql.includes('CREATE POLICY grades_faculty_insert ON public.grades'), 'Missing grades_faculty_insert policy');
+      assert.ok(hardeningSql.includes('CREATE POLICY grades_faculty_update ON public.grades'), 'Missing grades_faculty_update policy');
+      assert.ok(hardeningSql.includes('CREATE POLICY grades_faculty_delete ON public.grades'), 'Missing grades_faculty_delete policy');
+    });
+
+    check('20261219000000_db_connectivity_rls_hardening.sql: enables RLS & admin-only default-deny policy on legacy public.settings', () => {
+      assert.ok(hardeningSql.includes("to_regclass('public.settings')"), 'Must guard public.settings lockdown');
+      assert.ok(hardeningSql.includes('REVOKE ALL ON TABLE public.settings FROM anon'), 'Must revoke anon privileges on public.settings');
+      assert.ok(hardeningSql.includes('ALTER TABLE public.settings ENABLE ROW LEVEL SECURITY'), 'Must enable RLS on public.settings');
+      assert.ok(hardeningSql.includes('CREATE POLICY settings_admin_all ON public.settings'), 'Must add admin-only policy on public.settings');
+    });
+  }
+}
+
+const rollbackPath = path.join(root, 'supabase', 'rollbacks', '20261219000000_db_connectivity_rls_hardening_rollback.sql');
+if (fs.existsSync(rollbackPath)) {
+  const rollbackSql = stripSqlComments(fs.readFileSync(rollbackPath, 'utf8'));
+  check('supabase/rollbacks/20261219000000_db_connectivity_rls_hardening_rollback.sql: restores grades_faculty_all, drops new policies/functions, zero USING (true)', () => {
+    assert.ok(!/USING\s*\(\s*true\s*\)/i.test(rollbackSql), 'Found permissive USING (true) in rollback');
+    assert.ok(!/WITH\s+CHECK\s*\(\s*true\s*\)/i.test(rollbackSql), 'Found permissive WITH CHECK (true) in rollback');
+    assert.ok(rollbackSql.includes('CREATE POLICY grades_faculty_all ON public.grades'), 'Rollback must restore grades_faculty_all');
+    assert.ok(rollbackSql.includes('DROP FUNCTION IF EXISTS public.can_faculty_view_grade'), 'Rollback must drop can_faculty_view_grade');
+    assert.ok(rollbackSql.includes('DROP FUNCTION IF EXISTS public.can_faculty_edit_grade'), 'Rollback must drop can_faculty_edit_grade');
+    assert.ok(rollbackSql.includes('DROP FUNCTION IF EXISTS public.normalize_section_name'), 'Rollback must drop normalize_section_name');
+  });
+}
+
 // 2. Frontend username lookup check
 check('LoginPage routes username login & password reset through resolve_login_email RPC', () => {
   const loginCode = fs.readFileSync(path.join(root, 'src', 'pages', 'LoginPage.jsx'), 'utf8');

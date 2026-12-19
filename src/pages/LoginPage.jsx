@@ -2,18 +2,15 @@ import { useState } from 'react';
 import { normalizeEmail } from '../utils/email';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
+import { ROLE_HOME, PORTAL_ROLES } from '../lib/roles';
+import { MIN_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR } from '../lib/passwordPolicy';
 import schoolLogo from '../assets/logo.png';
 
 const CRIMSON = '#8B0000';
 
-const ROLE_HOME = {
-  admin:   '/dashboard',
-  teacher: '/teacher',
-  student: '/student',
-};
-
 export default function LoginPage() {
-  const { session, supabase, role, isPasswordRecovery, clearPasswordRecovery, logout } = useAuth();
+  const { session, supabase, role, dbError, isPasswordRecovery, clearPasswordRecovery, logout } = useAuth();
   const [email, setEmail]       = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -32,8 +29,8 @@ export default function LoginPage() {
   async function handleCompletePasswordReset(e) {
     e.preventDefault();
     setRecoveryStatus({ type: '', text: '' });
-    if (newPassword.length < 8) {
-      setRecoveryStatus({ type: 'error', text: 'New password must be at least 8 characters long.' });
+    if (!newPassword || newPassword.trim().length < MIN_PASSWORD_LENGTH || newPassword !== newPassword.trim()) {
+      setRecoveryStatus({ type: 'error', text: PASSWORD_LENGTH_ERROR });
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -124,19 +121,19 @@ export default function LoginPage() {
           ) : (
             <form onSubmit={handleCompletePasswordReset} style={styles.form}>
               <div style={{ fontSize: '13px', color: '#555', lineHeight: '1.5' }}>
-                Enter a new password for <strong>{session.user?.email}</strong> (minimum 8 characters).
+                Enter a new password for <strong>{session.user?.email}</strong> (minimum {MIN_PASSWORD_LENGTH} characters).
               </div>
               <div style={styles.fieldGroup}>
                 <label style={styles.label}>New Password</label>
                 <div style={styles.passwordWrapper}>
                   <input
                     type={showRecoveryPassword ? 'text' : 'password'}
-                    placeholder="Enter new password (min 8 chars)"
+                    placeholder={`Enter new password (min ${MIN_PASSWORD_LENGTH} chars)`}
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
                     style={styles.passwordInput}
                     required
-                    minLength={8}
+                    minLength={MIN_PASSWORD_LENGTH}
                     autoComplete="new-password"
                   />
                   <button
@@ -159,7 +156,7 @@ export default function LoginPage() {
                   onChange={e => setConfirmPassword(e.target.value)}
                   style={styles.input}
                   required
-                  minLength={8}
+                  minLength={MIN_PASSWORD_LENGTH}
                   autoComplete="new-password"
                 />
               </div>
@@ -194,7 +191,7 @@ export default function LoginPage() {
   }
 
   // Logged in but the account is archived or deactivated
-  if (session && role === 'inactive') {
+  if (session && role === PORTAL_ROLES.INACTIVE) {
     return (
       <div style={styles.loadScreen}>
         <div style={{ textAlign: 'center', maxWidth: '420px', padding: '0 16px' }}>
@@ -215,13 +212,13 @@ export default function LoginPage() {
   }
 
   // Logged in but the account isn't recognized in admins/faculty/students
-  if (session && role === 'unknown') {
+  if (session && role === PORTAL_ROLES.UNKNOWN) {
     return (
       <div style={styles.loadScreen}>
-        <div style={{ textAlign: 'center' }}>
-          <p>This account isn't linked to any admin, faculty, or student record.</p>
+        <div style={{ textAlign: 'center', maxWidth: '460px', padding: '0 16px' }}>
+          <p>{dbError ? 'Could not verify your portal account due to a database error.' : "This account isn't linked to any admin, faculty, or student record."}</p>
           <p style={{ fontSize: '13px', opacity: 0.85, marginTop: '8px' }}>
-            Contact your administrator, or make sure your login email matches the email on file.
+            {dbError || 'Contact your administrator, or make sure your login email matches the email on file.'}
           </p>
           <button
             type="button"
@@ -251,15 +248,19 @@ export default function LoginPage() {
 
     if (rpcErr.code === 'PGRST202' || /could not find the function/i.test(rpcErr.message || '')) {
       // Fallback only if resolve_login_email RPC has not yet been deployed to Supabase
-      const [{ data: adminRow }, { data: facultyRow }, { data: studentRow }] = await Promise.all([
+      const [adminRes, facultyRes, studentRes] = await Promise.all([
         supabase.from('admins').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
         supabase.from('faculty').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
         supabase.from('students').select('email').eq('username', usernameInput).limit(1).maybeSingle(),
       ]);
-      const found = adminRow?.email || facultyRow?.email || studentRow?.email;
+      if (adminRes.error) logDbError('LoginPage.resolveUsernameEmail(admins)', adminRes.error);
+      if (facultyRes.error) logDbError('LoginPage.resolveUsernameEmail(faculty)', facultyRes.error);
+      if (studentRes.error) logDbError('LoginPage.resolveUsernameEmail(students)', studentRes.error);
+      const found = adminRes.data?.email || facultyRes.data?.email || studentRes.data?.email;
       return { email: found ? normalizeEmail(found) : '', failed: false };
     }
 
+    logDbError('LoginPage.resolveUsernameEmail(rpc)', rpcErr);
     return { email: '', failed: true };
   }
 

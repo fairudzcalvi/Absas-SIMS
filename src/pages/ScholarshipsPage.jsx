@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { logDbError } from '../lib/supabaseClient';
 import { formatGradeSection } from '../utils/formatters';
 import { fetchFeeMatrix } from '../utils/feeMatrix';
 import {
@@ -164,6 +165,20 @@ export default function ScholarshipsPage() {
         fetchFeeMatrix(supabase),
         fetchAssistanceRegistry(supabase),
       ]);
+
+      const queryErrors = [
+        stuRes.error && { label: 'students', err: stuRes.error },
+        enrRes.error && { label: 'enrollments', err: enrRes.error },
+        secRes.error && { label: 'sections', err: secRes.error },
+        finRes.error && { label: 'student_finances', err: finRes.error },
+        schRes.error && { label: 'scholarships', err: schRes.error },
+      ].filter(Boolean);
+      if (queryErrors.length > 0) {
+        queryErrors.forEach(({ label, err }) => logDbError(`ScholarshipsPage.${label}`, err));
+        setErrorBanner(
+          `Database read error (${queryErrors.map(q => `${q.label}: ${q.err.message}`).join('; ')})`
+        );
+      }
 
       const rawStu = stuRes.data ?? [];
       setAllStudentsRaw(rawStu);

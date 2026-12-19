@@ -13,6 +13,7 @@ import {
   isSiblingDiscount,
 } from './financeRules';
 import { getBaseFees } from './feeMatrix';
+import { logDbError } from '../lib/supabaseClient.js';
 
 export const ASSISTANCE_REGISTRY_POLICY_NAME = 'Student Financial Assistance Registry';
 
@@ -60,7 +61,11 @@ export async function fetchAssistanceRegistry(supabase) {
       .limit(1)
       .maybeSingle();
 
-    if (error || !data?.description) return [];
+    if (error) {
+      logDbError('assistanceRegistry.fetchAssistanceRegistry', error);
+      return [];
+    }
+    if (!data?.description) return [];
     const parsed = JSON.parse(data.description);
     return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
@@ -249,9 +254,13 @@ export async function syncStudentAssistanceToFinance({
       ? await supabase.from('student_finances').update(extFin).eq(idCol, idVal)
       : await supabase.from('student_finances').update(extFin).eq('student_record_id', student.student_record_id).eq('school_year_id', schoolYear.id);
     if (res.error && /column|schema cache|42703/i.test(res.error.message || '')) {
-      await (idVal
+      res = await (idVal
         ? supabase.from('student_finances').update(coreFin).eq(idCol, idVal)
         : supabase.from('student_finances').update(coreFin).eq('student_record_id', student.student_record_id));
+    }
+    if (res.error) {
+      logDbError('assistanceRegistry.syncStudentFinances(update)', res.error);
+      throw res.error;
     }
   } else {
     const insFull = {
@@ -272,34 +281,44 @@ export async function syncStudentAssistanceToFinance({
     };
     let insRes = await supabase.from('student_finances').insert([insFull]);
     if (insRes.error && /column|schema cache|42703/i.test(insRes.error.message || '')) {
-      await supabase.from('student_finances').insert([insCore]);
+      insRes = await supabase.from('student_finances').insert([insCore]);
+    }
+    if (insRes.error) {
+      logDbError('assistanceRegistry.syncStudentFinances(insert)', insRes.error);
+      throw insRes.error;
     }
   }
 
   // Keep enrollment and active student record synchronized
-  const enrRes = await supabase
+  let enrRes = await supabase
     .from('enrollments')
     .update({ scholarship_id: primarySchId, secondary_scholarship_id: secondarySchId })
     .eq('student_record_id', student.student_record_id)
     .eq('school_year_id', schoolYear.id);
   if (enrRes.error && /column|schema cache|42703/i.test(enrRes.error.message || '')) {
-    await supabase
+    enrRes = await supabase
       .from('enrollments')
       .update({ scholarship_id: primarySchId })
       .eq('student_record_id', student.student_record_id)
       .eq('school_year_id', schoolYear.id);
   }
+  if (enrRes.error) {
+    logDbError('assistanceRegistry.syncEnrollments', enrRes.error);
+  }
 
   if (isActiveSchoolYear) {
-    const stuRes = await supabase
+    let stuRes = await supabase
       .from('students')
       .update({ scholarship_id: primarySchId, secondary_scholarship_id: secondarySchId })
       .eq('student_record_id', student.student_record_id);
     if (stuRes.error && /column|schema cache|42703/i.test(stuRes.error.message || '')) {
-      await supabase
+      stuRes = await supabase
         .from('students')
         .update({ scholarship_id: primarySchId })
         .eq('student_record_id', student.student_record_id);
+    }
+    if (stuRes.error) {
+      logDbError('assistanceRegistry.syncStudents', stuRes.error);
     }
   }
 }

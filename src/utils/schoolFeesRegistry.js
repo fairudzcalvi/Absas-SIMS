@@ -6,6 +6,8 @@
  * (Financial category) scoped by School Year, without altering live DB schema.
  */
 
+import { logDbError } from '../lib/supabaseClient.js';
+
 export const SCHOOL_FEES_REGISTRY_POLICY_NAME = 'Student Additional Fees Registry';
 
 export const FEE_SCOPE_OPTIONS = [
@@ -119,11 +121,38 @@ export async function fetchSchoolFeesRegistry(supabase) {
       .limit(1)
       .maybeSingle();
 
-    if (error || !data?.description) return [];
+    if (error) {
+      logDbError('fetchSchoolFeesRegistry', error);
+      return [];
+    }
+    if (!data?.description) return [];
     const parsed = JSON.parse(data.description);
     return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    console.error('Error loading school additional fees registry:', err);
+    logDbError('fetchSchoolFeesRegistry(parse)', err);
+    return [];
+  }
+}
+
+/**
+ * Student-scoped loader for additional fees: calls server-side `get_my_additional_fees` RPC
+ * so students only ever receive their own charges (never other students' financial records).
+ * Falls back to `fetchSchoolFeesRegistry` only if the RPC is not yet deployed (`PGRST202`).
+ */
+export async function fetchStudentOwnAdditionalFees(supabase) {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase.rpc('get_my_additional_fees');
+    if (!error) {
+      return Array.isArray(data) ? data : [];
+    }
+    if (error.code === 'PGRST202' || /could not find the function/i.test(error.message || '')) {
+      return await fetchSchoolFeesRegistry(supabase);
+    }
+    logDbError('fetchStudentOwnAdditionalFees(rpc)', error);
+    return [];
+  } catch (err) {
+    logDbError('fetchStudentOwnAdditionalFees', err);
     return [];
   }
 }

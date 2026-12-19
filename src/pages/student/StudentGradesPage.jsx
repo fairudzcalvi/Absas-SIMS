@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
+import { logDbError } from '../../lib/supabaseClient';
 import { buildStudentSubjectList, subjectsMatch } from '../../utils/curriculum';
 import { getBaseFees, fetchFeeMatrix } from '../../utils/feeMatrix';
 import { calculateProratedTuition, evaluateFinancialHold } from '../../utils/financeRules';
@@ -50,7 +51,14 @@ export default function StudentGradesPage() {
           gQuery = gQuery.eq('school_year', currentSy.year_label);
         }
 
-        const [{ data: gData }, { data: sData }, snap, { data: finRows }, { data: schList }, feesData] = await Promise.all([
+        const [
+          { data: gData, error: gErr },
+          { data: sData, error: sErr },
+          snap,
+          { data: finRows, error: finErr },
+          { data: schList, error: schErr },
+          feesData,
+        ] = await Promise.all([
           gQuery,
           supabase
             .from('subjects')
@@ -65,6 +73,11 @@ export default function StudentGradesPage() {
           fetchFeeMatrix(supabase),
         ]);
 
+        if (gErr) logDbError('StudentGradesPage.grades', gErr);
+        if (sErr) logDbError('StudentGradesPage.subjects', sErr);
+        if (finErr) logDbError('StudentGradesPage.student_finances', finErr);
+        if (schErr) logDbError('StudentGradesPage.scholarships', schErr);
+
         if (ignore) return;
         const subReg = await fetchSubjectRegistry(supabase, sData ?? []);
         const syDbSubjects = filterSubjectsForSy(sData ?? [], subReg, currentSy);
@@ -72,7 +85,7 @@ export default function StudentGradesPage() {
         // Evaluate financial hold for overdue balance (strictly match current S.Y., falling back only to unscoped legacy rows)
         const finRow =
           (finRows ?? []).find(
-            f => (currentSy?.id && f.school_year_id === currentSy.id) || (currentSy?.year_label && f.school_year === currentSy.year_label)
+            f => (currentSy?.id && f.school_year_id && String(f.school_year_id) === String(currentSy.id)) || (currentSy?.year_label && f.school_year === currentSy.year_label)
           ) ||
           (!isHistoricalYear ? (finRows ?? []).find(f => !f.school_year_id && !f.school_year) : null) ||
           null;
@@ -81,31 +94,44 @@ export default function StudentGradesPage() {
         const priSch = (schList ?? []).find(s => String(s.id) === String(priSchId)) || null;
         const secSch = (schList ?? []).find(s => String(s.id) === String(secSchId)) || null;
 
+        const hasRecordInSy = Boolean(snap?.enrolled || finRow || (gData && gData.length > 0));
         const effectiveGrade = snap.gradeLevel ?? (gData?.[0]?.grade_level ?? null);
-        let effectiveFees = getBaseFees(effectiveGrade, feesData);
-        let effectiveFinRow = finRow;
-        if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
-          const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
-          effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
-          effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
+        if (!hasRecordInSy) {
+          setFinancialHold({
+            isOverdue: false,
+            overdueAmount: 0,
+            expectedCumulativeDue: 0,
+            balance: 0,
+            netAssessment: 0,
+            amountPaid: 0,
+          });
+        } else {
+          let effectiveFees = getBaseFees(effectiveGrade, feesData);
+          let effectiveFinRow = finRow;
+          if (!finRow && !isHistoricalYear && profile.student_type === 'Transferee' && Number(profile.months_elapsed) > 0) {
+            const prorated = calculateProratedTuition(effectiveFees.tuition, profile.months_elapsed);
+            effectiveFees = { ...effectiveFees, tuition: prorated.proratedTuition };
+            effectiveFinRow = { months_elapsed: prorated.monthsElapsed, prorated_months: prorated.remainingMonths };
+          }
+
+          const hold = evaluateFinancialHold({
+            financeRow: effectiveFinRow,
+            baseFees: effectiveFees,
+            primaryScholarship: priSch,
+            secondaryScholarship: secSch,
+            activeQuarterNumber: activeQuarter?.quarter_number || 1,
+            schoolYear: currentSy,
+          });
+          setFinancialHold(hold);
         }
 
-        const hold = evaluateFinancialHold({
-          financeRow: effectiveFinRow,
-          baseFees: effectiveFees,
-          primaryScholarship: priSch,
-          secondaryScholarship: secSch,
-          activeQuarterNumber: activeQuarter?.quarter_number || 1,
-          schoolYear: currentSy,
-        });
-        setFinancialHold(hold);
-
         if (currentSy?.id) {
-          const { data: qData } = await supabase
+          const { data: qData, error: qErr } = await supabase
             .from('quarters')
             .select('*')
             .eq('school_year_id', currentSy.id)
             .order('quarter_number', { ascending: true });
+          if (qErr) logDbError('StudentGradesPage.quarters', qErr);
 
           if (!ignore && qData && qData.length > 0) {
             const keys = qData.map(q => `${q.quarter_number}Q`);
