@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { createClient } from '@supabase/supabase-js';
-import { emailPattern } from '../utils/email';
+import { resolveAcademicYearSelection } from '../utils/academicYearSelection';
+import { resolvePortalRoleFromSession } from '../utils/authRoleResolution';
+import { logDbError } from '../lib/supabaseClient';
 
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
@@ -30,34 +32,44 @@ export function AuthProvider({ children }) {
   const [availableQuarters, setAvailableQuarters]       = useState([]);
   const [activePolicy, setActivePolicy]                 = useState(null);
   const [academicPolicies, setAcademicPolicies]         = useState([]);
+  const [academicInfoLoading, setAcademicInfoLoading]   = useState(true);
+  const [academicInfoError, setAcademicInfoError]       = useState('');
+  const [hasActiveSchoolYear, setHasActiveSchoolYear]   = useState(true);
   const prevActiveIdRef = useRef(null);
+  const academicReqRef  = useRef(0);
+  const selectedYearRef = useRef(null);
+  useEffect(() => { selectedYearRef.current = selectedSchoolYear; }, [selectedSchoolYear]);
 
   async function fetchAcademicInfo() {
+    const reqId = ++academicReqRef.current;
+    setAcademicInfoLoading(true);
     try {
       // 1. Fetch all school years
-      const { data: allYears } = await supabase
+      const { data: allYears, error: syErr } = await supabase
         .from('school_years')
         .select('*')
         .order('created_at', { ascending: false });
+      if (reqId !== academicReqRef.current) return;
+      if (syErr) {
+        logDbError('AuthContext.fetchAcademicInfo(school_years)', syErr);
+        setAcademicInfoError(syErr.message || 'Unable to load school years.');
+        return;
+      }
 
       const yearsList = allYears || [];
       setSchoolYears(yearsList);
 
-      const activeSy = yearsList.find(y => y.is_active) || yearsList[0] || null;
       const prevActiveId = prevActiveIdRef.current;
-      prevActiveIdRef.current = activeSy?.id || null;
-      setActiveSchoolYear(activeSy);
-
-      // Default selectedSchoolYear to active; switch automatically if the user was viewing the active S.Y. and a new S.Y. became active
-      setSelectedSchoolYear(prev => {
-        if (!prev) return activeSy;
-        const stillExists = yearsList.find(y => y.id === prev.id);
-        if (!stillExists) return activeSy;
-        if (prevActiveId && String(prev.id) === String(prevActiveId) && activeSy && String(activeSy.id) !== String(prev.id)) {
-          return activeSy;
-        }
-        return stillExists;
+      const selection = resolveAcademicYearSelection({
+        yearsList,
+        prevSelected: selectedYearRef.current,
+        prevActiveId,
       });
+      const activeSy = selection.activeYear;
+      prevActiveIdRef.current = selection.trueActiveYear?.id || null;
+      setHasActiveSchoolYear(selection.hasActiveSchoolYear);
+      setActiveSchoolYear(activeSy);
+      setSelectedSchoolYear(selection.selected);
 
       // 2. Fetch active quarter for the active school year
       if (activeSy) {
@@ -107,8 +119,15 @@ export function AuthProvider({ children }) {
         passing_grade: 75,
         attendance_warning_threshold: 10,
       });
+      setAcademicInfoError('');
     } catch (err) {
-      console.error('Error fetching academic info and policies:', err);
+      if (reqId !== academicReqRef.current) return;
+      logDbError('AuthContext.fetchAcademicInfo', err);
+      setAcademicInfoError(err?.message || 'Unable to load school year configuration.');
+    } finally {
+      if (reqId === academicReqRef.current) {
+        setAcademicInfoLoading(false);
+      }
     }
   }
 
@@ -139,92 +158,9 @@ export function AuthProvider({ children }) {
   }, [selectedSchoolYear]);
 
   async function resolveRole(currentSession) {
-    if (!currentSession) {
-      setRole(null);
-      setProfile(null);
-      return;
-    }
-
-    if (!currentSession?.user?.email && !currentSession?.user?.id) {
-      setRole('unknown');
-      setProfile(null);
-      return;
-    }
-
-    try {
-      // Anchor lookup on auth user_id first, with case-insensitive email fallback for legacy linked records
-      const authUid = currentSession.user.id || null;
-      const email = currentSession.user.email ? emailPattern(currentSession.user.email) : '';
-
-      async function findAnchoredProfile(table) {
-        if (authUid) {
-          const byUid = await supabase
-            .from(table)
-            .select('*')
-            .eq('user_id', authUid)
-            .limit(1)
-            .maybeSingle();
-          if (!byUid.error && byUid.data) return byUid.data;
-        }
-        if (email) {
-          const byEmail = await supabase
-            .from(table)
-            .select('*')
-            .ilike('email', email)
-            .limit(1)
-            .maybeSingle();
-          if (!byEmail.error && byEmail.data) return byEmail.data;
-        }
-        return null;
-      }
-
-      // Check admins first
-      const admin = await findAnchoredProfile('admins');
-
-      if (admin) {
-        setRole('admin');
-        setProfile(admin);
-        return;
-      }
-
-      // Then check faculty (teachers)
-      const faculty = await findAnchoredProfile('faculty');
-
-      if (faculty) {
-        const empStatus = (faculty.employment_status || 'active').toLowerCase();
-        if (faculty.is_archived || ['archived', 'inactive', 'resigned', 'terminated', 'retired', 'transferred'].includes(empStatus)) {
-          setRole('inactive');
-          setProfile(null);
-          return;
-        }
-        setRole('teacher');
-        setProfile(faculty);
-        return;
-      }
-
-      // Then check students
-      const student = await findAnchoredProfile('students');
-
-      if (student) {
-        const stuStatus = (student.status || 'active').toLowerCase();
-        if (student.is_archived || ['archived', 'inactive', 'dropped', 'transferred', 'transferred out'].includes(stuStatus)) {
-          setRole('inactive');
-          setProfile(null);
-          return;
-        }
-        setRole('student');
-        setProfile(student);
-        return;
-      }
-
-      // Logged in but not found in any table
-      setRole('unknown');
-      setProfile(null);
-    } catch (err) {
-      console.error('Error resolving account role:', err);
-      setRole('unknown');
-      setProfile(null);
-    }
+    const resolved = await resolvePortalRoleFromSession(supabase, currentSession);
+    setRole(resolved.role);
+    setProfile(resolved.profile);
   }
 
   useEffect(() => {
@@ -233,6 +169,10 @@ export function AuthProvider({ children }) {
       resolveRole(session);
       if (session) {
         fetchAcademicInfo();
+      } else {
+        academicReqRef.current += 1;
+        setAcademicInfoLoading(false);
+        setAcademicInfoError('');
       }
     });
 
@@ -247,9 +187,13 @@ export function AuthProvider({ children }) {
       if (session) {
         fetchAcademicInfo();
       } else {
+        academicReqRef.current += 1;
+        setAcademicInfoLoading(false);
+        setAcademicInfoError('');
         setSchoolYears([]);
         setActiveSchoolYear(null);
         setSelectedSchoolYear(null);
+        setHasActiveSchoolYear(true);
         setActiveQuarter(null);
         setSelectedQuarter(null);
         setAvailableQuarters([]);
@@ -277,6 +221,7 @@ export function AuthProvider({ children }) {
       clearPasswordRecovery: () => setIsPasswordRecovery(false),
       schoolYears,
       activeSchoolYear,
+      hasActiveSchoolYear,
       selectedSchoolYear,
       setSelectedSchoolYear,
       activeQuarter,
@@ -286,6 +231,8 @@ export function AuthProvider({ children }) {
       isHistoricalYear: Boolean(selectedSchoolYear && !selectedSchoolYear.is_active),
       activePolicy,
       academicPolicies,
+      academicInfoLoading,
+      academicInfoError,
       refreshAcademicInfo: fetchAcademicInfo,
       refreshAcademicYear: fetchAcademicInfo,
       logout,

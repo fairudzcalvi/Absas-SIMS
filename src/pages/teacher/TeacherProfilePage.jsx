@@ -1,6 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { cleanSectionName } from '../../utils/formatters';
+import {
+  resolveTeacherPageContext,
+  createLatestRequestTracker,
+  fetchSySections,
+  getAdvisedSectionsForProfile,
+} from '../../utils/teacherRoster';
 
 /* ── SVG Icons (Zero Emojis) ─────────────────────────────────── */
 function IcoUser() {
@@ -47,37 +53,82 @@ function Field({ label, value, fullWidth = false }) {
 }
 
 export default function TeacherProfilePage() {
-  const { profile, session, supabase, selectedSchoolYear, activeSchoolYear } = useAuth();
+  const {
+    profile,
+    session,
+    supabase,
+    selectedSchoolYear,
+    isHistoricalYear,
+    academicInfoLoading,
+    academicInfoError,
+    hasActiveSchoolYear,
+  } = useAuth();
   const f = profile ?? {};
-  const currentSy = selectedSchoolYear || activeSchoolYear;
+  const currentSy = selectedSchoolYear || null;
 
-  const [advisorySections, setAdvisorySections] = useState([]);
+  const [advisoryState, setAdvisoryState] = useState({
+    key: '',
+    sections: [],
+    error: '',
+  });
   const [newPassword, setNewPassword]         = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword]       = useState(false);
   const [savingPassword, setSavingPassword]   = useState(false);
   const [pwStatus, setPwStatus]               = useState({ type: '', text: '' });
 
+  const advisoryTrackerRef = useRef(createLatestRequestTracker());
+
+  const pageContext = resolveTeacherPageContext({
+    supabase,
+    profile,
+    currentSy,
+    isHistoricalYear,
+    academicInfoLoading,
+    academicInfoError,
+    hasActiveSchoolYear,
+  });
+  const contextKey = pageContext.ok ? pageContext.contextKey : '';
+
   useEffect(() => {
-    let ignore = false;
-    async function loadAdvisory() {
-      if (!f?.faculty_record_id && !f?.faculty_id) return;
-      let q = supabase.from('sections').select('id, section_name, grade_level, adviser_id, status').eq('status', 'Active');
-      if (currentSy?.id) q = q.eq('school_year_id', currentSy.id);
-      const { data } = await q;
-      if (!ignore && data) {
-        const facRecId = f.faculty_record_id ? String(f.faculty_record_id) : '';
-        const facId = (f.faculty_id || '').toLowerCase().trim();
-        const mine = data.filter(sec => {
-          const adv = sec.adviser_id ? String(sec.adviser_id).trim() : '';
-          return (facRecId && adv === facRecId) || (facId && adv.toLowerCase() === facId);
-        });
-        setAdvisorySections(mine);
-      }
+    const tracker = advisoryTrackerRef.current;
+    const reqId = tracker.next();
+
+    if (!contextKey) {
+      return () => {
+        tracker.invalidate();
+      };
     }
-    loadAdvisory();
-    return () => { ignore = true; };
-  }, [supabase, f?.faculty_record_id, f?.faculty_id, currentSy]);
+
+    fetchSySections(supabase, currentSy, '', {
+      isHistoricalYear,
+      throwOnError: true,
+    })
+      .then(sySections => {
+        if (!tracker.isCurrent(reqId)) return;
+        const mine = getAdvisedSectionsForProfile(sySections, profile);
+        setAdvisoryState({ key: contextKey, sections: mine, error: '' });
+      })
+      .catch(err => {
+        if (!tracker.isCurrent(reqId)) return;
+        setAdvisoryState({
+          key: contextKey,
+          sections: [],
+          error: err?.message || 'Unable to verify advisory section for the selected school year.',
+        });
+      });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, contextKey]);
+
+  const isCurrentAdvisory = Boolean(contextKey) && advisoryState.key === contextKey;
+  const advisorySections = isCurrentAdvisory ? advisoryState.sections : [];
+  const advisoryLoading = pageContext.status === 'loading' || (pageContext.ok && !isCurrentAdvisory);
+  const advisoryError =
+    (!pageContext.ok && pageContext.status !== 'loading' ? pageContext.message : '') ||
+    (isCurrentAdvisory ? advisoryState.error : '');
 
   async function handlePasswordChange(e) {
     e.preventDefault();
@@ -185,9 +236,13 @@ export default function TeacherProfilePage() {
             <Field
               label="Advisory Section"
               value={
-                advisorySections.length > 0
-                  ? advisorySections.map(s => `Grade ${s.grade_level} - ${cleanSectionName(s.section_name, s.grade_level)}`).join(', ')
-                  : f.adviser_grade_level ? `Grade ${f.adviser_grade_level}` : 'None Assigned'
+                advisoryLoading
+                  ? 'Loading...'
+                  : advisoryError
+                    ? 'Unavailable'
+                    : advisorySections.length > 0
+                      ? advisorySections.map(s => `Grade ${s.grade_level} - ${cleanSectionName(s.section_name, s.grade_level)}`).join(', ')
+                      : 'None Assigned'
               }
             />
             <Field label="Subjects Taught"     value={f.subjects_taught} fullWidth />
@@ -253,6 +308,7 @@ export default function TeacherProfilePage() {
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
                     placeholder="Enter at least 6 characters"
+                    minLength={6}
                     required
                     style={{ flex: 1 }}
                   />

@@ -5,6 +5,8 @@
  * or added for that year, while preserving historical subjects per school year.
  */
 
+import { logDbError } from '../lib/supabaseClient.js';
+
 export const SUBJECT_SY_POLICY_NAME = 'School Year Subject Assignments';
 
 export function parseSubjectRegistry(rawDescription) {
@@ -36,11 +38,14 @@ export async function resolveBaselineSubjectBySy(supabase, allSubjects = []) {
   const allIds = Array.from(new Set((allSubjects ?? []).map(s => String(s.subject_id)).filter(Boolean)));
   if (!supabase || allIds.length === 0) return {};
 
-  const [{ data: syRows }, { data: schedRows }, { data: gradeRows }] = await Promise.all([
+  const [{ data: syRows, error: syErr }, { data: schedRows, error: schedErr }, { data: gradeRows, error: gradeErr }] = await Promise.all([
     supabase.from('school_years').select('id, year_label, is_active, created_at').order('year_label', { ascending: true }),
     supabase.from('schedules').select('school_year_id, school_year'),
     supabase.from('grades').select('school_year_id, school_year'),
   ]);
+  if (syErr) logDbError('subjectSyRegistry.resolveBaseline(school_years)', syErr);
+  if (schedErr) logDbError('subjectSyRegistry.resolveBaseline(schedules)', schedErr);
+  if (gradeErr) logDbError('subjectSyRegistry.resolveBaseline(grades)', gradeErr);
 
   const years = syRows ?? [];
   if (years.length === 0) return {};
@@ -70,6 +75,81 @@ export async function resolveBaselineSubjectBySy(supabase, allSubjects = []) {
   return baseline;
 }
 
+/**
+ * Teacher-safe subject registry loader (Decision D4 / T2.3):
+ * - Queries ONLY the explicit `school_policies` registry row (`School Year Subject Assignments`).
+ * - NEVER triggers `resolveBaselineSubjectBySy`, so unrelated school-wide `schedules`
+ *   and `grades` are NEVER read even for school-year metadata.
+ * - Returns an explicit unavailable state (`available: false`, `bySy: null`) whenever the
+ *   policy row is missing, malformed, or unreadable so callers never guess subject availability.
+ * - Preserves shared Admin `fetchSubjectRegistry` behavior untouched.
+ */
+export async function fetchTeacherSubjectRegistry(supabase) {
+  if (!supabase) {
+    return {
+      ok: false,
+      available: false,
+      bySy: null,
+      error: new Error('Database connection is unavailable.'),
+    };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('school_policies')
+      .select('id, policy_name, description, is_active, created_at')
+      .eq('policy_name', SUBJECT_SY_POLICY_NAME)
+      .order('is_active', { ascending: false })
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      logDbError('subjectSyRegistry.fetchTeacherSubjectRegistry', error);
+      return { ok: false, available: false, bySy: null, error };
+    }
+
+    const existingRow = (data ?? [])[0] || null;
+    if (!existingRow || !existingRow.description) {
+      return { ok: true, available: false, bySy: null, error: null };
+    }
+
+    let rawParsed = null;
+    try {
+      rawParsed = typeof existingRow.description === 'string'
+        ? JSON.parse(existingRow.description)
+        : existingRow.description;
+    } catch {
+      return { ok: false, available: false, bySy: null, error: new Error('Subject registry format is invalid.') };
+    }
+
+    if (!rawParsed || typeof rawParsed !== 'object' || !rawParsed.bySy || typeof rawParsed.bySy !== 'object') {
+      return { ok: false, available: false, bySy: null, error: new Error('Subject registry format is invalid.') };
+    }
+
+    return {
+      ok: true,
+      available: true,
+      bySy: parseSubjectRegistry(rawParsed),
+      error: null,
+    };
+  } catch (err) {
+    logDbError('subjectSyRegistry.fetchTeacherSubjectRegistry(catch)', err);
+    return { ok: false, available: false, bySy: null, error: err };
+  }
+}
+
+/**
+ * Strict fail-closed variant of `filterSubjectsForSy` for teacher views:
+ * - Never guesses global subject availability when `bySy` is missing, unavailable,
+ *   empty, or lacks an explicit entry for `currentSy.id`.
+ */
+export function filterSubjectsForSyStrict(allSubjects = [], bySy = null, currentSy = null) {
+  const syId = currentSy?.id !== null && currentSy?.id !== undefined ? String(currentSy.id).trim() : '';
+  if (!syId || !bySy || typeof bySy !== 'object' || !Object.hasOwn(bySy, syId)) {
+    return [];
+  }
+  const allowedIds = new Set((bySy[syId] || []).map(String));
+  return (allSubjects ?? []).filter(s => allowedIds.has(String(s.subject_id)));
+}
+
 export async function fetchSubjectRegistry(supabase, allSubjects = []) {
   if (!supabase) return {};
   try {
@@ -80,13 +160,17 @@ export async function fetchSubjectRegistry(supabase, allSubjects = []) {
       .order('is_active', { ascending: false })
       .order('created_at', { ascending: true });
 
-    if (error) return {};
+    if (error) {
+      logDbError('subjectSyRegistry.fetchSubjectRegistry', error);
+      return {};
+    }
     const existingRow = (data ?? [])[0] || null;
     if (existingRow) {
       return parseSubjectRegistry(existingRow.description);
     }
     return await resolveBaselineSubjectBySy(supabase, allSubjects);
-  } catch {
+  } catch (err) {
+    logDbError('subjectSyRegistry.fetchSubjectRegistry(catch)', err);
     return {};
   }
 }

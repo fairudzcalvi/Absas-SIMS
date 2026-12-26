@@ -1,16 +1,31 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { cleanSectionName, formatGradeSection } from '../../utils/formatters';
 import { formatDaysShort } from '../../utils/scheduleDays';
 import {
-  isLeadershipProfile,
-  fetchTeacherSchedules,
-  fetchSySections,
+  NO_ASSIGNED_CLASSES_MESSAGE,
+  resolveTeacherPageContext,
+  createLatestRequestTracker,
+  resolveTeacherAssignmentScope,
+  resolveAuthorizedSchedules,
+  fetchScopedStudents,
+  fetchScopedAttendance,
+  getAuthorizedSectionsForFilter,
+  sanitizeTeacherSelection,
+  resolveAuthorizedRoutePreset,
+  filterAuthorizedRoster,
+  isStudentAccessibleInRoster,
   canTeacherEditStudent,
   parseSectionFilterToken,
-  fetchScopedStudents,
 } from '../../utils/teacherRoster';
+import {
+  MUTATION_OUTCOMES,
+  createMutationSubmissionGuard,
+  buildAttendanceMutationContextKey,
+  validateAttendanceDateForSchoolYear,
+  saveTeacherAttendance,
+} from '../../utils/teacherMutationGuards';
 
 /* ── Icons (Strictly Zero Emojis) ────────────────────────── */
 function IcoAttendance() {
@@ -38,11 +53,10 @@ function IcoCalendar() {
   );
 }
 
-const GRADE_OPTIONS = Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: `Grade ${i + 1}` }));
 const STATUS_OPTIONS = ['Present', 'Absent', 'Late', 'Excused'];
 
 const STATUS_COLORS = {
-  present: '#28a745', absent: '#dc3545', late: '#ffc107', excused: '#17a2b8',
+  present: '#28a745', absent: '#dc3545', late: '#ffc107', excused: '#17a2b8', unmarked: '#64748b',
 };
 
 function todayISO() {
@@ -51,182 +65,623 @@ function todayISO() {
 }
 
 export default function TeacherAttendancePage() {
-  const { supabase, profile, selectedSchoolYear, activeSchoolYear, isHistoricalYear } = useAuth();
-  const currentSy = selectedSchoolYear || activeSchoolYear;
+  const {
+    supabase,
+    profile,
+    selectedSchoolYear,
+    isHistoricalYear,
+    academicInfoLoading,
+    academicInfoError,
+    hasActiveSchoolYear,
+  } = useAuth();
+  const currentSy = selectedSchoolYear || null;
   const location = useLocation();
 
-  const initialGrade = location.state?.presetGrade ? String(location.state.presetGrade) : '';
-  const initialSecClean = location.state?.presetSection
-    ? cleanSectionName(location.state.presetSection, location.state?.presetGrade)
-    : '';
-  const initialSecToken = initialSecClean
-    ? (initialGrade ? `${initialGrade}::${initialSecClean}` : initialSecClean)
-    : '';
+  const pageContext = resolveTeacherPageContext({
+    supabase,
+    profile,
+    currentSy,
+    isHistoricalYear,
+    academicInfoLoading,
+    academicInfoError,
+    hasActiveSchoolYear,
+  });
+  const syInfo = pageContext.sy;
+  const contextKey = pageContext.ok ? pageContext.contextKey : '';
 
-  const [date, setDate]                   = useState(todayISO());
-  const [gradeFilter, setGrade]           = useState(initialGrade);
-  const [sectionFilter, setSectionFilter] = useState(initialSecToken);
-  const [statusFilter, setStatusFilter]   = useState('');
-  const [search, setSearch]               = useState('');
-  const [availableSections, setAvailableSections] = useState([]);
-  const [teacherSchedules, setTeacherSchedules]   = useState([]);
-  const [students, setStudents]           = useState([]);
-  const [attendance, setAttendance]       = useState({}); // { student_record_id: status }
-  const [loading, setLoading]             = useState(true);
-  const [saving, setSaving]               = useState(false);
-  const [saved, setSaved]                 = useState(false);
-  const [saveError, setSaveError]         = useState('');
+  const [date, setDate] = useState(todayISO());
+  const [filterState, setFilterState] = useState({
+    key: '',
+    userModified: false,
+    grade: '',
+    section: '',
+    status: '',
+    search: '',
+  });
 
-  // Load teacher's personal schedules
+  const [rosterState, setRosterState] = useState({
+    key: '',
+    scope: null,
+    rosterContext: null,
+    students: [],
+    error: '',
+  });
+  const [attState, setAttState] = useState({
+    key: '',
+    status: 'idle',
+    existingMap: {},
+    draftMap: {},
+    error: '',
+    compatWarning: '',
+  });
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const [saving, setSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState({
+    key: '',
+    saved: false,
+    error: '',
+    needsReload: false,
+  });
+
+  const rosterTrackerRef  = useRef(createLatestRequestTracker());
+  const attTrackerRef     = useRef(createLatestRequestTracker());
+  const saveGuardRef      = useRef(createMutationSubmissionGuard());
+  const saveContextKeyRef = useRef('');
+  const savedTimerRef     = useRef(null);
+
+  const isCurrentFilters = Boolean(contextKey) && filterState.key === contextKey;
+  const statusFilter = isCurrentFilters ? filterState.status : '';
+  const search       = isCurrentFilters ? filterState.search : '';
+
+  function updateFilters(patch) {
+    setFilterState(prev => {
+      const base = prev.key === contextKey
+        ? prev
+        : { key: contextKey, userModified: false, grade: '', section: '', status: '', search: '' };
+      return { ...base, ...patch, key: contextKey };
+    });
+  }
+
+  // 1. Resolve teacher assignments and authorized roster for the selected school year
   useEffect(() => {
-    let ignore = false;
-    fetchTeacherSchedules(supabase, profile, currentSy, isHistoricalYear)
-      .then(mySch => {
-        if (!ignore) setTeacherSchedules(mySch);
-      })
-      .catch(() => {
-        if (!ignore) setTeacherSchedules([]);
-      });
-    return () => { ignore = true; };
-  }, [supabase, profile, currentSy, isHistoricalYear]);
+    const tracker = rosterTrackerRef.current;
+    const reqId = tracker.next();
 
-  // Load sections (for selected grade, or all active sections when "All Grades" is active)
-  useEffect(() => {
-    let ignore = false;
-    fetchSySections(supabase, currentSy, gradeFilter)
-      .then(secs => {
-        if (!ignore) setAvailableSections(secs);
-      })
-      .catch(() => {
-        if (!ignore) setAvailableSections([]);
-      });
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, currentSy]);
+    if (!contextKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
 
-  const isLeadership = useMemo(() => isLeadershipProfile(profile), [profile]);
-
-  // Immediately load matching students (including All Grades by default) and existing attendance for date
-  useEffect(() => {
-    let ignore = false;
-    async function loadRosterAndAttendance() {
-      const studs = await fetchScopedStudents({
+    async function loadAuthorizedRoster() {
+      const scope = await resolveTeacherAssignmentScope({
         supabase,
+        profile,
         currentSy,
         isHistoricalYear,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!scope.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: scope.error || 'Failed to load assigned classes for the selected school year.',
+        });
+        return;
+      }
+
+      if (!scope.isElevated && !scope.hasAnyAssignment) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: '',
+        });
+        return;
+      }
+
+      const rosterRes = await fetchScopedStudents({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+        assignmentScope: scope,
+        returnResult: true,
+      });
+      if (!tracker.isCurrent(reqId)) return;
+
+      if (!rosterRes.ok) {
+        setRosterState({
+          key: contextKey,
+          scope,
+          rosterContext: null,
+          students: [],
+          error: rosterRes.error || 'Failed to load authorized student roster.',
+        });
+        return;
+      }
+
+      setRosterState({
+        key: contextKey,
+        scope,
+        rosterContext: rosterRes.rosterContext,
+        students: rosterRes.students,
+        error: '',
+      });
+    }
+
+    loadAuthorizedRoster().catch(err => {
+      if (!tracker.isCurrent(reqId)) return;
+      setRosterState({
+        key: contextKey,
+        scope: null,
+        rosterContext: null,
+        students: [],
+        error: err?.message || 'Unexpected error while loading attendance roster.',
+      });
+    });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, contextKey]);
+
+  const isCurrentRoster = Boolean(contextKey) && rosterState.key === contextKey;
+  const assignmentScope = isCurrentRoster ? rosterState.scope : null;
+  const rosterContext = isCurrentRoster ? rosterState.rosterContext : null;
+  const rosterStudents = useMemo(
+    () => (isCurrentRoster ? rosterState.students : []),
+    [isCurrentRoster, rosterState.students]
+  );
+  const contextBlockedError =
+    !pageContext.ok && pageContext.status !== 'loading' ? pageContext.message : '';
+  const loadError = contextBlockedError || (isCurrentRoster ? rosterState.error : '');
+  const rosterLoading = pageContext.status === 'loading' || (pageContext.ok && !isCurrentRoster);
+
+  // Validate route-state preset (including presetSectionId & presetSchoolYearId) strictly against assignmentScope
+  const validatedPreset = useMemo(
+    () =>
+      resolveAuthorizedRoutePreset({
+        locationState: location.state,
+        currentSy,
+        assignmentScope,
+      }),
+    [location.state, currentSy, assignmentScope]
+  );
+
+  const effectiveRawGrade =
+    isCurrentFilters && filterState.userModified ? filterState.grade : validatedPreset.gradeFilter;
+  const effectiveRawSection =
+    isCurrentFilters && filterState.userModified ? filterState.section : validatedPreset.sectionFilter;
+
+  // Derive sanitized dropdown filters synchronously so stale cross-year/unauthorized presets clear immediately
+  const sanitizedSelection = useMemo(
+    () =>
+      sanitizeTeacherSelection({
+        assignmentScope,
+        gradeFilter: effectiveRawGrade,
+        sectionFilter: effectiveRawSection,
+      }),
+    [assignmentScope, effectiveRawGrade, effectiveRawSection]
+  );
+  const gradeFilter = sanitizedSelection.gradeFilter;
+  const sectionFilter = sanitizedSelection.sectionFilter;
+
+  const authorizedRosterIds = useMemo(
+    () => rosterStudents.map(s => s.student_record_id).filter(id => id != null),
+    [rosterStudents]
+  );
+  const authorizedRosterIdsKey = useMemo(
+    () => authorizedRosterIds.join(','),
+    [authorizedRosterIds]
+  );
+
+  const dateValidation = syInfo.id
+    ? validateAttendanceDateForSchoolYear(date, syInfo)
+    : { ok: false, code: 'MISSING_SCHOOL_YEAR_ID', message: '' };
+
+  const shouldLoadAttendance = Boolean(
+    contextKey &&
+      isCurrentRoster &&
+      assignmentScope?.ok &&
+      rosterContext &&
+      date &&
+      dateValidation.ok &&
+      authorizedRosterIds.length > 0
+  );
+  const attKey = shouldLoadAttendance
+    ? `${contextKey}|${date}|${authorizedRosterIdsKey}|${reloadTick}`
+    : '';
+
+  // 2. Load attendance strictly for authorized student IDs, selected date, and selected school year
+  // Never fabricates Present for unmarked students or after a failed/incomplete fetch.
+  useEffect(() => {
+    const tracker = attTrackerRef.current;
+    const reqId = tracker.next();
+
+    if (!attKey) {
+      return () => {
+        tracker.invalidate();
+      };
+    }
+
+    fetchScopedAttendance({
+      supabase,
+      profile,
+      currentSy,
+      isHistoricalYear,
+      assignmentScope,
+      rosterContext,
+      studentIds: authorizedRosterIds,
+      date,
+    })
+      .then(res => {
+        if (!tracker.isCurrent(reqId)) return;
+        if (!res.ok) {
+          setAttState({
+            key: attKey,
+            status: 'error',
+            existingMap: {},
+            draftMap: {},
+            error: 'Attendance data could not be verified.',
+            compatWarning: res.compatibilityWarning || '',
+          });
+          return;
+        }
+        const existingMap = {};
+        for (const r of res.data ?? []) {
+          if (!r || r.student_record_id == null || !r.status) continue;
+          existingMap[r.student_record_id] = {
+            status: r.status,
+            school_year_id: r.school_year_id ?? null,
+            school_year: r.school_year ?? null,
+          };
+        }
+        setAttState({
+          key: attKey,
+          status: 'loaded',
+          existingMap,
+          draftMap: {},
+          error: '',
+          compatWarning: res.compatibilityWarning || '',
+        });
+      })
+      .catch(() => {
+        if (!tracker.isCurrent(reqId)) return;
+        setAttState({
+          key: attKey,
+          status: 'error',
+          existingMap: {},
+          draftMap: {},
+          error: 'Attendance data could not be verified.',
+          compatWarning: '',
+        });
+      });
+
+    return () => {
+      tracker.invalidate();
+    };
+  }, [supabase, profile, currentSy, isHistoricalYear, assignmentScope, rosterContext, authorizedRosterIds, date, attKey]);
+
+  const isCurrentAtt = Boolean(attKey) && attState.key === attKey;
+  const existingAttMap = useMemo(
+    () => (isCurrentAtt && attState.status === 'loaded' ? attState.existingMap : {}),
+    [isCurrentAtt, attState.status, attState.existingMap]
+  );
+  const draftAttMap = useMemo(
+    () => (isCurrentAtt && attState.status === 'loaded' ? attState.draftMap : {}),
+    [isCurrentAtt, attState.status, attState.draftMap]
+  );
+  const attError = isCurrentAtt ? attState.error : '';
+  const compatWarning = isCurrentAtt ? attState.compatWarning : '';
+  const attLoading = shouldLoadAttendance && !isCurrentAtt;
+  const attendanceLoadState = useMemo(
+    () => ({
+      status: !shouldLoadAttendance
+        ? 'idle'
+        : !isCurrentAtt
+          ? 'loading'
+          : attState.status,
+      key: attKey,
+    }),
+    [shouldLoadAttendance, isCurrentAtt, attState.status, attKey]
+  );
+
+  const saveContextKey = buildAttendanceMutationContextKey({
+    profile,
+    currentSy,
+    isHistoricalYear,
+    gradeFilter,
+    sectionFilter,
+    date,
+    pageContextStatus: pageContext.status,
+    pageContextWritable: pageContext.writable,
+    academicInfoLoading,
+    academicInfoError,
+    hasActiveSchoolYear,
+  });
+
+  useEffect(() => {
+    const guard = saveGuardRef.current;
+    saveContextKeyRef.current = saveContextKey;
+    guard.invalidate();
+    if (savedTimerRef.current) {
+      clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = null;
+    }
+    return () => {
+      // T2-24 F: Immediately invalidate in-flight mutation sequences on unmount, logout, or context switch
+      saveContextKeyRef.current = '';
+      guard.invalidate();
+      if (savedTimerRef.current) {
+        clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, [saveContextKey]);
+
+  const saved = saveFeedback.key === saveContextKey && saveFeedback.saved;
+  const saveError = saveFeedback.key === saveContextKey ? saveFeedback.error : '';
+  const needsReload = saveFeedback.key === saveContextKey && saveFeedback.needsReload;
+
+  function clearSaveFeedback() {
+    setSaveFeedback({ key: saveContextKey, saved: false, error: '', needsReload: false });
+  }
+
+  const teacherSchedules = useMemo(
+    () =>
+      assignmentScope?.ok
+        ? resolveAuthorizedSchedules({
+            teacherSchedules: assignmentScope.teacherSchedules,
+            assignmentScope,
+          })
+        : [],
+    [assignmentScope]
+  );
+
+  const authorizedGradeOptions = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return assignmentScope.authorizedGradeLevels.map(g => ({
+      value: String(g),
+      label: `Grade ${g}`,
+    }));
+  }, [assignmentScope]);
+
+  const availableSections = useMemo(() => {
+    if (!assignmentScope?.ok) return [];
+    return getAuthorizedSectionsForFilter({ assignmentScope, gradeFilter });
+  }, [assignmentScope, gradeFilter]);
+
+  // Apply grade, section, and search filters strictly inside the authorized roster (zero DB hits per keystroke)
+  const scopedStudents = useMemo(
+    () =>
+      filterAuthorizedRoster(rosterStudents, {
         gradeFilter,
         sectionFilter,
         search,
-      });
-
-      const map = {};
-      if (studs.length > 0 && date) {
-        const { data: existing } = await supabase
-          .from('attendance')
-          .select('student_record_id, status')
-          .eq('date', date)
-          .in('student_record_id', studs.map(s => s.student_record_id));
-
-        (existing ?? []).forEach(r => { map[r.student_record_id] = r.status; });
-        studs.forEach(s => { if (!map[s.student_record_id]) map[s.student_record_id] = 'Present'; });
-      }
-
-      if (!ignore) {
-        setStudents(studs);
-        setAttendance(map);
-        setSaveError('');
-        setLoading(false);
-      }
-    }
-
-    loadRosterAndAttendance().catch(() => {
-      if (!ignore) setLoading(false);
-    });
-    return () => { ignore = true; };
-  }, [supabase, gradeFilter, sectionFilter, search, date, currentSy, isHistoricalYear]);
+      }),
+    [rosterStudents, gradeFilter, sectionFilter, search]
+  );
 
   const authorizedStudentIds = useMemo(() => {
     const allowed = new Set();
-    for (const s of students) {
-      if (canTeacherEditStudent({
-        profile,
-        teacherSchedules,
-        sectionsList: availableSections,
-        student: s,
-      })) {
+    if (!assignmentScope?.ok) return allowed;
+    for (const s of scopedStudents) {
+      if (canTeacherEditStudent({ assignmentScope, student: s })) {
         allowed.add(s.student_record_id);
       }
     }
     return allowed;
-  }, [students, profile, teacherSchedules, availableSections]);
+  }, [scopedStudents, assignmentScope]);
 
   const authorizedCount = authorizedStudentIds.size;
-  const isAuthorizedToRecord = authorizedCount > 0;
+  const isAuthorizedToRecord =
+    authorizedCount > 0 &&
+    !loadError &&
+    !attError &&
+    attendanceLoadState.status === 'loaded' &&
+    dateValidation.ok;
+
+  const unmarkedEditableStudents = useMemo(() => {
+    if (attendanceLoadState.status !== 'loaded') return [];
+    return scopedStudents.filter(s => {
+      if (!authorizedStudentIds.has(s.student_record_id)) return false;
+      const id = s.student_record_id;
+      return !draftAttMap[id] && !existingAttMap[id]?.status;
+    });
+  }, [attendanceLoadState.status, scopedStudents, authorizedStudentIds, draftAttMap, existingAttMap]);
+
+  function markAllUnmarkedPresent() {
+    if (isHistoricalYear || !pageContext.ok || !pageContext.writable || !isAuthorizedToRecord || unmarkedEditableStudents.length === 0) return;
+    clearSaveFeedback();
+    setAttState(prev => {
+      if (prev.key !== attKey || prev.status !== 'loaded') return prev;
+      const nextDraft = { ...prev.draftMap };
+      for (const s of unmarkedEditableStudents) {
+        if (!nextDraft[s.student_record_id] && !prev.existingMap[s.student_record_id]?.status) {
+          nextDraft[s.student_record_id] = 'Present';
+        }
+      }
+      return { ...prev, draftMap: nextDraft };
+    });
+  }
 
   async function handleSave() {
-    if (students.length === 0) return;
-    if (!date) {
-      setSaveError('Please select a valid date before saving attendance.');
-      return;
-    }
+    if (scopedStudents.length === 0) return;
+    if (saveGuardRef.current.isInFlight()) return;
+    // T2.3.1: block ALL mutations while the academic context is unverified, errored or read-only.
+    if (!pageContext.ok || !pageContext.writable) return;
+
+    const submittedCtx = saveContextKey;
+    const submittedAttKey = attKey;
+    saveContextKeyRef.current = submittedCtx;
+
     if (isHistoricalYear) {
-      alert(`Attendance cannot be modified for archived S.Y. ${currentSy?.year_label}.`);
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'This school year is read-only.',
+        needsReload: false,
+      });
       return;
     }
-    const targetStudents = students.filter(s => authorizedStudentIds.has(s.student_record_id));
+
+    if (attendanceLoadState.status !== 'loaded') {
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'Attendance data could not be verified.',
+        needsReload: false,
+      });
+      return;
+    }
+
+    const targetStudents = scopedStudents.filter(
+      s => authorizedStudentIds.has(s.student_record_id) && isStudentAccessibleInRoster(rosterStudents, s)
+    );
     if (targetStudents.length === 0) {
-      alert('Attendance recording is restricted to assigned class teachers or advisers. Please select your assigned section or request coverage authorization.');
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'You are not authorized to record attendance for this class.',
+        needsReload: false,
+      });
+      return;
+    }
+
+    const recordsToSave = [];
+    for (const s of targetStudents) {
+      const id = s.student_record_id;
+      if (draftAttMap[id]) {
+        recordsToSave.push({ student_record_id: id, status: draftAttMap[id], source: 'explicit' });
+      } else if (existingAttMap[id]?.status) {
+        recordsToSave.push({ student_record_id: id, status: existingAttMap[id].status, source: 'existing' });
+      }
+    }
+
+    if (recordsToSave.length === 0) {
+      setSaveFeedback({
+        key: submittedCtx,
+        saved: false,
+        error: 'Mark attendance for at least one student before saving.',
+        needsReload: false,
+      });
       return;
     }
 
     setSaving(true);
-    setSaved(false);
-    setSaveError('');
+    setSaveFeedback({ key: submittedCtx, saved: false, error: '', needsReload: false });
+
     try {
-      const rowsWithSy = targetStudents.map(s => ({
-        student_record_id: s.student_record_id,
+      const result = await saveTeacherAttendance({
+        supabase,
+        profile,
+        currentSy,
+        isHistoricalYear,
+        academicInfoLoading,
+        academicInfoError,
+        hasActiveSchoolYear,
+        pageContext,
+        assignmentScope,
+        rosterContext,
         date,
-        status: attendance[s.student_record_id] ?? 'Present',
-        school_year_id: currentSy?.id || null,
-        school_year: currentSy?.year_label || '2026-2027',
-      }));
+        attendanceLoadState,
+        records: recordsToSave,
+        submissionGuard: saveGuardRef.current,
+        getContextKey: () => saveContextKeyRef.current,
+      });
 
-      let { error: finalError } = await supabase
-        .from('attendance')
-        .upsert(rowsWithSy, { onConflict: 'student_record_id,date' });
-
-      if (finalError && /column|schema cache|42703/i.test(finalError.message || '')) {
-        const baseRows = rowsWithSy.map(({ student_record_id, date: d, status }) => ({ student_record_id, date: d, status }));
-        const fbRes = await supabase
-          .from('attendance')
-          .upsert(baseRows, { onConflict: 'student_record_id,date' });
-        finalError = fbRes.error;
+      if (result.code === 'DUPLICATE_SUBMISSION') {
+        return;
       }
 
-      if (finalError) throw finalError;
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2500);
-    } catch (err) {
-      console.error('Error saving attendance:', err);
-      setSaveError(err?.message || 'Failed to save attendance to database.');
+      if (result.savedRecords.length > 0 && !result.staleContext) {
+        setAttState(prev => {
+          if (prev.key !== submittedAttKey) return prev;
+          const nextExisting = { ...prev.existingMap };
+          const nextDraft = { ...prev.draftMap };
+          for (const rec of result.savedRecords) {
+            if (!rec || rec.student_record_id == null) continue;
+            nextExisting[rec.student_record_id] = {
+              status: rec.status,
+              school_year_id: rec.school_year_id ?? syInfo.id,
+              school_year: rec.school_year ?? syInfo.yearLabel,
+            };
+            delete nextDraft[rec.student_record_id];
+          }
+          return { ...prev, existingMap: nextExisting, draftMap: nextDraft };
+        });
+      }
+
+      if (result.staleContext || saveContextKeyRef.current !== submittedCtx) {
+        return;
+      }
+
+      if (result.ok && result.outcome === MUTATION_OUTCOMES.SUCCESS) {
+        setSaveFeedback({ key: submittedCtx, saved: true, error: '', needsReload: false });
+        if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = setTimeout(() => {
+          if (saveContextKeyRef.current === submittedCtx) {
+            setSaveFeedback(prev => (prev.key === submittedCtx ? { ...prev, saved: false } : prev));
+          }
+        }, 2500);
+      } else {
+        setSaveFeedback({
+          key: submittedCtx,
+          saved: false,
+          error: result.message || 'Some records could not be saved.',
+          needsReload: Boolean(result.needsReload),
+        });
+      }
     } finally {
       setSaving(false);
     }
   }
 
-  const counts = students.reduce((acc, s) => {
-    const st = (attendance[s.student_record_id] ?? 'Present').toLowerCase();
-    acc[st] = (acc[st] ?? 0) + 1;
-    return acc;
-  }, {});
+  const counts = useMemo(
+    () =>
+      scopedStudents.reduce((acc, s) => {
+        const id = s.student_record_id;
+        const resolved = draftAttMap[id] || existingAttMap[id]?.status || '';
+        const key = resolved ? resolved.toLowerCase() : 'unmarked';
+        acc[key] = (acc[key] ?? 0) + 1;
+        return acc;
+      }, {}),
+    [scopedStudents, draftAttMap, existingAttMap]
+  );
 
   const displayedStudents = useMemo(() => {
-    if (!statusFilter) return students;
-    return students.filter(s => (attendance[s.student_record_id] ?? 'Present') === statusFilter);
-  }, [students, attendance, statusFilter]);
+    if (!statusFilter) return scopedStudents;
+    return scopedStudents.filter(s => {
+      const id = s.student_record_id;
+      const resolved = draftAttMap[id] || existingAttMap[id]?.status || '';
+      if (statusFilter === '__unmarked__') return !resolved;
+      return resolved === statusFilter;
+    });
+  }, [scopedStudents, draftAttMap, existingAttMap, statusFilter]);
 
   const { section: activeSecLabel } = parseSectionFilterToken(sectionFilter);
   const hasFilters = Boolean(gradeFilter || sectionFilter || statusFilter || search.trim());
-  const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+  const loading = rosterLoading || attLoading;
+  const noAssignedClasses =
+    !rosterLoading &&
+    !loadError &&
+    Boolean(assignmentScope?.ok) &&
+    !assignmentScope.isElevated &&
+    !assignmentScope.hasAnyAssignment;
+  const dateStr = new Date().toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
 
   return (
     <>
@@ -258,7 +713,7 @@ export default function TeacherAttendancePage() {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => { setGrade(''); setSectionFilter(''); setStatusFilter(''); setSearch(''); }}
+                onClick={() => updateFilters({ userModified: true, grade: '', section: '', status: '', search: '' })}
               >
                 Clear Filters
               </button>
@@ -289,23 +744,27 @@ export default function TeacherAttendancePage() {
               </div>
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 {teacherSchedules.map(sch => {
-                  const schSecClean = sch.section_name ? cleanSectionName(sch.section_name, sch.grade_level) : '';
-                  const schToken = schSecClean ? `${sch.grade_level}::${schSecClean}` : '';
+                  const schGrade = sch.resolvedGradeLevel || sch.grade_level;
+                  const schSecClean = sch.resolvedSectionName || cleanSectionName(sch.section_name, schGrade);
+                  const schToken = schSecClean && schGrade ? `${schGrade}::${schSecClean}` : '';
                   const isSelected =
-                    String(gradeFilter) === String(sch.grade_level) &&
+                    String(gradeFilter) === String(schGrade) &&
                     (!schSecClean || activeSecLabel.toLowerCase().trim() === schSecClean.toLowerCase().trim());
                   return (
                     <button
-                      key={sch.schedule_id}
+                      key={sch.schedule_id || `${schGrade}-${schSecClean}-${sch.subject}`}
                       type="button"
                       onClick={() => {
-                        setGrade(String(sch.grade_level || ''));
-                        setSectionFilter(schToken);
+                        updateFilters({
+                          userModified: true,
+                          grade: String(schGrade || ''),
+                          section: schToken,
+                        });
                       }}
                       className={`btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
                       style={{ fontSize: '12px', padding: '4px 10px' }}
                     >
-                      {sch.grade_level ? `Grade ${sch.grade_level}` : ''}
+                      {schGrade ? `Grade ${schGrade}` : ''}
                       {schSecClean ? ` (${schSecClean})` : ''} — {sch.subject}
                       {sch.day_of_week ? ` [${formatDaysShort(sch.day_of_week)}]` : ''}
                     </button>
@@ -318,7 +777,15 @@ export default function TeacherAttendancePage() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '16px', alignItems: 'flex-end' }}>
             <div className="form-group" style={{ marginBottom: 0 }}>
               <label>Date</label>
-              <input type="date" value={date} onChange={e => setDate(e.target.value)} style={{ width: '100%' }} />
+              <input
+                type="date"
+                value={date}
+                onChange={e => {
+                  setDate(e.target.value);
+                  clearSaveFeedback();
+                }}
+                style={{ width: '100%' }}
+              />
             </div>
 
             <div className="form-group" style={{ marginBottom: 0 }}>
@@ -327,13 +794,13 @@ export default function TeacherAttendancePage() {
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={gradeFilter}
-                onChange={e => {
-                  setGrade(e.target.value);
-                  setSectionFilter('');
-                }}
+                disabled={authorizedGradeOptions.length === 0}
+                onChange={e => updateFilters({ userModified: true, grade: e.target.value, section: '' })}
               >
-                <option value="">All Grades</option>
-                {GRADE_OPTIONS.map(g => <option key={g.value} value={g.value}>{g.label}</option>)}
+                <option value="">{assignmentScope?.isElevated ? 'All Grades' : 'My Assigned Grades'}</option>
+                {authorizedGradeOptions.map(g => (
+                  <option key={g.value} value={g.value}>{g.label}</option>
+                ))}
               </select>
             </div>
 
@@ -343,20 +810,24 @@ export default function TeacherAttendancePage() {
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={sectionFilter}
+                disabled={availableSections.length === 0}
                 onChange={e => {
                   const val = e.target.value;
                   const parsed = parseSectionFilterToken(val);
-                  if (!gradeFilter && parsed.grade) setGrade(parsed.grade);
-                  setSectionFilter(val);
+                  updateFilters({
+                    userModified: true,
+                    grade: !gradeFilter && parsed.grade ? parsed.grade : gradeFilter,
+                    section: val,
+                  });
                 }}
               >
-                <option value="">All Sections</option>
+                <option value="">{assignmentScope?.isElevated ? 'All Sections' : 'My Assigned Sections'}</option>
                 {availableSections.map(sec => {
                   const displayName = cleanSectionName(sec.section_name, sec.grade_level);
                   const token = `${sec.grade_level}::${displayName}`;
                   const label = gradeFilter ? displayName : formatGradeSection(sec.grade_level, displayName);
                   return (
-                    <option key={sec.id} value={token}>
+                    <option key={sec.id || token} value={token}>
                       {label}
                     </option>
                   );
@@ -370,12 +841,13 @@ export default function TeacherAttendancePage() {
                 className="filter-select"
                 style={{ width: '100%' }}
                 value={statusFilter}
-                onChange={e => setStatusFilter(e.target.value)}
+                onChange={e => updateFilters({ status: e.target.value })}
               >
                 <option value="">All Statuses</option>
                 {STATUS_OPTIONS.map(opt => (
                   <option key={opt} value={opt}>{opt}</option>
                 ))}
+                <option value="__unmarked__">Unmarked</option>
               </select>
             </div>
 
@@ -387,12 +859,12 @@ export default function TeacherAttendancePage() {
                   style={{ width: '100%', paddingRight: search ? '32px' : '12px' }}
                   placeholder="Name, LRN, or ID..."
                   value={search}
-                  onChange={e => setSearch(e.target.value)}
+                  onChange={e => updateFilters({ search: e.target.value })}
                 />
                 {search && (
                   <button
                     type="button"
-                    onClick={() => setSearch('')}
+                    onClick={() => updateFilters({ search: '' })}
                     style={{
                       position: 'absolute',
                       right: '8px',
@@ -424,10 +896,15 @@ export default function TeacherAttendancePage() {
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: '10px' }}>
             <h2 className="card-title">
-              {gradeFilter ? `Grade ${gradeFilter}${activeSecLabel ? ` — ${activeSecLabel}` : ''}` : 'All Students'} —{' '}
+              {gradeFilter
+                ? `Grade ${gradeFilter}${activeSecLabel ? ` — ${activeSecLabel}` : ''}`
+                : assignmentScope?.isElevated
+                  ? 'All Students'
+                  : 'My Assigned Students'}{' '}
+              —{' '}
               {date ? new Date(date + 'T00:00:00').toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : 'Select Date'}
             </h2>
-            {students.length > 0 && (
+            {!loading && !loadError && !attError && scopedStudents.length > 0 && (
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                 {Object.entries(counts).map(([s, n]) => (
                   <span key={s} className="badge" style={{ backgroundColor: STATUS_COLORS[s] ?? '#888', color: s === 'late' ? '#000' : '#fff' }}>
@@ -438,16 +915,54 @@ export default function TeacherAttendancePage() {
             )}
           </div>
 
-          {!isHistoricalYear && students.length > 0 && !isAuthorizedToRecord && (
-            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fff8f6', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px' }}>
-              <strong>Read-Only Mode:</strong> You are not scheduled or assigned as adviser for {gradeFilter ? 'this grade/section' : 'the displayed students'}. Select your assigned section or contact leadership for coverage authorization.
+          {date && syInfo.id && !dateValidation.ok && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fffbeb', border: '1px solid #fde68a', borderLeft: '4px solid #d97706', borderRadius: '6px', color: '#92400e', fontSize: '13px', fontWeight: '600' }}>
+              {dateValidation.message || 'Please select a valid attendance date within the active school year.'}
+            </div>
+          )}
+
+          {loadError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
+              Unable to load attendance roster: {loadError}
+            </div>
+          )}
+
+          {attError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderLeft: '4px solid #b91c1c', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+              <span>{attError}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  clearSaveFeedback();
+                  setReloadTick(t => t + 1);
+                }}
+              >
+                Retry Loading
+              </button>
+            </div>
+          )}
+
+          {compatWarning && !attError && (
+            <div style={{ margin: '0 16px 12px 16px', padding: '10px 14px', background: '#fffbeb', border: '1px solid #fde68a', borderLeft: '4px solid #d97706', borderRadius: '6px', color: '#92400e', fontSize: '12px' }}>
+              {compatWarning}
             </div>
           )}
 
           {loading ? (
             <p className="empty-message">Loading students...</p>
+          ) : loadError || attError ? (
+            <p className="empty-message">Attendance data could not be verified. Please try refreshing.</p>
+          ) : !dateValidation.ok ? (
+            <p className="empty-message">{dateValidation.message || 'Please select a valid attendance date.'}</p>
+          ) : noAssignedClasses ? (
+            <p className="empty-message">{NO_ASSIGNED_CLASSES_MESSAGE}</p>
           ) : displayedStudents.length === 0 ? (
-            <p className="empty-message">No students found matching the selected filters.</p>
+            <p className="empty-message">
+              {hasFilters
+                ? 'No students found matching the selected filters.'
+                : 'No enrolled students found in your assigned classes for the selected school year.'}
+            </p>
           ) : (
             <>
               <div className="table-container">
@@ -463,10 +978,17 @@ export default function TeacherAttendancePage() {
                   </thead>
                   <tbody>
                     {displayedStudents.map((s, i) => {
-                      const status = attendance[s.student_record_id] ?? 'Present';
-                      const canEditRow = !isHistoricalYear && authorizedStudentIds.has(s.student_record_id);
+                      const stuId = s.student_record_id;
+                      const draftStatus = draftAttMap[stuId] || '';
+                      const existingStatus = existingAttMap[stuId]?.status || '';
+                      const status = draftStatus || existingStatus;
+                      const canEditRow =
+                        !isHistoricalYear && authorizedStudentIds.has(stuId) &&
+                        pageContext.ok && pageContext.writable &&
+                        attendanceLoadState.status === 'loaded' &&
+                        dateValidation.ok;
                       return (
-                        <tr key={s.student_record_id} style={{ opacity: canEditRow || isLeadership ? 1 : 0.78 }}>
+                        <tr key={stuId}>
                           <td style={{ color: '#888', width: '36px' }}>{i + 1}</td>
                           <td style={{ fontFamily: 'monospace', fontWeight: 'bold', color: '#8B0000' }}>{s.lrn_id || s.student_id || '—'}</td>
                           <td style={{ fontWeight: '600' }}>{s.first_name} {s.last_name}</td>
@@ -493,11 +1015,17 @@ export default function TeacherAttendancePage() {
                                   disabled={!canEditRow}
                                   onClick={() => {
                                     if (!canEditRow) return;
-                                    if (status === opt) {
-                                      setAttendance(a => ({ ...a, [s.student_record_id]: 'Present' }));
-                                    } else {
-                                      setAttendance(a => ({ ...a, [s.student_record_id]: opt }));
-                                    }
+                                    clearSaveFeedback();
+                                    setAttState(prev => {
+                                      if (prev.key !== attKey || prev.status !== 'loaded') return prev;
+                                      return {
+                                        ...prev,
+                                        draftMap: {
+                                          ...prev.draftMap,
+                                          [stuId]: opt,
+                                        },
+                                      };
+                                    });
                                   }}
                                   onMouseEnter={(e) => {
                                     if (canEditRow && status !== opt) {
@@ -522,11 +1050,16 @@ export default function TeacherAttendancePage() {
                                     color: status === opt ? (opt === 'Late' ? '#000' : '#fff') : STATUS_COLORS[opt.toLowerCase()],
                                     transition: 'all 0.15s',
                                   }}
-                                  title={canEditRow ? `Click to set as ${opt}` : 'Read-Only (not assigned to this section)'}
+                                  title={canEditRow ? `Click to set as ${opt}` : 'Read-Only (Archived School Year)'}
                                 >
                                   {opt}
                                 </button>
                               ))}
+                              {!status && (
+                                <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b', marginLeft: '4px' }}>
+                                  Unmarked
+                                </span>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -536,32 +1069,51 @@ export default function TeacherAttendancePage() {
                 </table>
               </div>
               {saveError && (
-                <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600' }}>
-                  Error saving attendance: {saveError}
+                <div style={{ marginTop: '12px', padding: '10px 14px', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', color: '#991b1b', fontSize: '13px', fontWeight: '600', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                  <span>{saveError}</span>
+                  {needsReload && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        clearSaveFeedback();
+                        setReloadTick(t => t + 1);
+                      }}
+                    >
+                      Reload Records
+                    </button>
+                  )}
                 </div>
               )}
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '16px', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
                 {isHistoricalYear && (
                   <span style={{ fontSize: '13px', color: '#856404', fontWeight: '600' }}>
-                    Read-Only (Archived School Year)
+                    This school year is read-only.
                   </span>
                 )}
-                {!isHistoricalYear && authorizedCount > 0 && authorizedCount < students.length && (
-                  <span style={{ fontSize: '12px', color: '#64748b' }}>
-                    Saving will update your {authorizedCount} assigned {authorizedCount === 1 ? 'student' : 'students'}.
-                  </span>
+                {!isHistoricalYear && isAuthorizedToRecord && unmarkedEditableStudents.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={markAllUnmarkedPresent}
+                    disabled={saving || needsReload}
+                  >
+                    Mark Unmarked Present ({unmarkedEditableStudents.length})
+                  </button>
                 )}
-                <button className="btn btn-primary" onClick={handleSave} disabled={saving || isHistoricalYear || !isAuthorizedToRecord || !date}>
+                <button
+                  className="btn btn-primary"
+                  onClick={handleSave}
+                  disabled={saving || isHistoricalYear || !pageContext.ok || !pageContext.writable || !isAuthorizedToRecord || !date || !dateValidation.ok || needsReload}
+                >
                   <IcoSave />{' '}
                   {isHistoricalYear
                     ? 'Locked (Archived S.Y.)'
-                    : !isAuthorizedToRecord
-                      ? 'Read-Only (Unauthorized)'
-                      : saving
-                        ? 'Saving...'
-                        : saved
-                          ? 'Saved!'
-                          : 'Save Attendance'}
+                    : saving
+                      ? 'Saving...'
+                      : saved
+                        ? 'Saved!'
+                        : 'Save Attendance'}
                 </button>
               </div>
             </>
